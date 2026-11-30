@@ -767,6 +767,25 @@ export class DispenseScene {
   }
 
   // ── Camera ──
+  // Pixels at the bottom of the viewport covered by floating bars (playback / press). Framing fits the view into
+  // the area above them, and a projection offset centres it there without moving the orbit target.
+  setBottomInset(px) {
+    const v = Math.max(0, Math.round(px || 0));
+    if (v === (this.bottomInset || 0)) return;
+    this.bottomInset = v;
+    if (this.config) this.fit(this.mode, { animate: false });
+  }
+
+  applyViewOffset() {
+    const w = this.host.clientWidth || 800;
+    const h = this.host.clientHeight || 500;
+    const shift = Math.min(this.bottomInset || 0, h * 0.45) / 2;
+    for (const cam of [this.ortho, this.persp]) {
+      if (shift > 0) cam.setViewOffset(w, h, 0, shift, w, h);
+      else cam.clearViewOffset();
+    }
+  }
+
   resize() {
     const w = this.host.clientWidth;
     const h = this.host.clientHeight;
@@ -855,6 +874,10 @@ export class DispenseScene {
     const w = this.host.clientWidth || 800;
     const h = this.host.clientHeight || 500;
     const aspect = w / h;
+    // Fit into the part of the viewport above the floating bars, then scale back to the full height.
+    const safeH = h - Math.min(this.bottomInset || 0, h * 0.45);
+    const safeAspect = w / safeH;
+    this.applyViewOffset();
     const { pts, target } = this.framing(mode);
     const direction = this.freeOrbit ? this.camera.position.clone().sub(this.controls.target).normalize() : this.isoDirection();
     // Measure the framed points in the view basis of the chosen direction.
@@ -870,9 +893,9 @@ export class DispenseScene {
     const depth = Math.max(1, ...view.map((p) => Math.abs(p.z + 5000)));
     if (mode === 'follow') {
       hw = 20;
-      hh = hw / aspect;
+      hh = hw / safeAspect;
     }
-    const span = Math.max(hh, hw / aspect) * 2;
+    const span = Math.max(hh, hw / safeAspect) * 2 * (h / safeH);
     let end;
     if (this.projection === 'ortho') end = { position: target.clone().add(direction.clone().multiplyScalar(5000)), target: target.clone(), span };
     else {
