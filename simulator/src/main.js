@@ -1428,6 +1428,21 @@ function setFocus(on) {
   if (!on) requestAnimationFrame(() => renderChart());
 }
 const inFocus = () => $('#app').classList.contains('focus');
+// Keep the framed view clear of the floating bars at the bottom of the stage (playback bar, press bar).
+function syncStageInset() {
+  const vp = $('#viewport').getBoundingClientRect();
+  let top = vp.bottom;
+  for (const bar of $$('.stage-bars > *')) {
+    if (bar.hidden || !bar.offsetHeight) continue;
+    top = Math.min(top, bar.getBoundingClientRect().top);
+  }
+  scene?.setBottomInset(top < vp.bottom ? vp.bottom - top + 8 : 0);
+}
+{
+  const ro = new ResizeObserver(() => syncStageInset());
+  $$('.stage-bars > *').forEach((bar) => ro.observe(bar));
+  ro.observe($('#viewport'));
+}
 $('#focus-toggle').onclick = () => setFocus(!inFocus());
 $('#focus-exit').onclick = () => setFocus(false);
 $('#focus-play').onclick = () => $('#play').click();
