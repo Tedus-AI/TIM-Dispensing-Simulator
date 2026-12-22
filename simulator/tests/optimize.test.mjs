@@ -7,7 +7,8 @@ import { judge, rank, optimizeSettings, searchSpace } from '../src/optimize.js';
 
 const registry = JSON.parse(readFileSync(new URL('../../data/engineering_defaults_v0.3.json', import.meta.url)));
 const goals = { coverage: 90, overflow: 3 };
-const row = (depositedMl, coveredPercent, squeezeOutMm) => ({ depositedMl, coveredPercent, squeezeOutMm });
+// `stalled: null`: the plate reached the spacer (a result that does not say so never passes, v3.2).
+const row = (depositedMl, coveredPercent, squeezeOutMm) => ({ depositedMl, coveredPercent, squeezeOutMm, stalled: null });
 
 test('ranking: passing rows by least material, then failing rows by how far they miss', () => {
   assert.equal(judge(row(0.5, 92, 2), goals).pass, true);

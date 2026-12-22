@@ -2,18 +2,44 @@
 // takes its badge text and style from here and the glossary under the table explains each one in everyday
 // words, so the two cannot drift apart. `plain` says what it means; `todo` says what to do about it.
 import { OPTIMIZE_DEFAULTS, STANDOFF_MAX } from '../optimize.js';
+import { limited } from '../goals.js';
 
-// The two verdicts that carry a number. The glossary shows them with an x in its place.
+const digits = (v, d) => Number(v).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+/** A press time in the unit a person would use: seconds, then minutes from 10 min, then hours from 2 h. */
+export const pressTimeText = (s) => (!Number.isFinite(s) ? '—' : s < 600 ? `${digits(s, s < 10 ? 1 : 0)} s` : s < 7200 ? `${digits(s / 60, 0)} 分` : `${digits(s / 3600, 1)} 小時`);
+export const thicknessText = (mm) => (!Number.isFinite(mm) ? '—' : digits(mm, mm < 0.1 ? 3 : 2));
+
+// The verdicts that carry a number. The glossary shows them with an x in its place.
 export const shortLabel = (points) => `覆蓋差 ${points}%`;
 export const overLabel = (mm) => `溢膠超 ${mm} mm`;
+export const hotLabel = (degrees) => `溫升超 ${degrees} °C`;
+export const slowLabel = (time) => `壓合超 ${time}`;
+export const SEAT_LABEL = '膠層沒到位';
+export const UNKNOWN_SEAT_LABEL = '膠層未記錄';
 /** The text of a row that misses a goal: one of the two, or both joined. Empty when neither is missed. */
 export const missLabel = (short, over) => [short ? shortLabel(short) : '', over ? overLabel(over) : ''].filter(Boolean).join('・');
+const near = (v, d = 1) => digits(v, v < 0.1 ? d + 1 : d);
+/** The coverage / overflow part of a judgement (goals.js) as badge text; empty when both are met. */
+export const missedAmount = (j) => missLabel(j.short > 1e-9 ? near(j.short) : '', j.over > 1e-9 ? near(j.over) : '');
+/** Everything a judgement misses, for the places that list it all (results card, scenarios, tolerance, report). */
+export const missedAll = (j) =>
+  [j.seated ? '' : j.unknown ? UNKNOWN_SEAT_LABEL : SEAT_LABEL, missedAmount(j), j.hot > 1e-9 ? hotLabel(Number.isFinite(j.hot) ? near(j.hot, 2) : '—') : '', j.slow > 1e-9 ? slowLabel(pressTimeText(j.slow)) : ''].filter(Boolean).join('・');
+
+/** The goals in words, always in the same order; `names` picks single ones (goals.js: missedLow, missedHigh). */
+export const GOAL_TEXT = Object.freeze({
+  coverage: (g) => `覆蓋 ≥ ${g.coverage}%`,
+  overflow: (g) => `溢膠 ≤ ${g.overflow} mm`,
+  seat: () => '膠層壓到墊片',
+  rise: (g) => `溫升 ≤ ${g.rise} °C`,
+  pressTime: (g) => `壓合 ≤ ${pressTimeText(g.pressTime)}`,
+});
+export const goalsText = (g) => ['coverage', 'overflow', 'seat', ...(limited(g.rise) ? ['rise'] : []), ...(limited(g.pressTime) ? ['pressTime'] : [])].map((k) => GOAL_TEXT[k](g)).join('、');
 
 export const VERDICTS = Object.freeze({
   pass: {
     label: '達標',
     cls: 'ok-badge',
-    plain: '這組可以用。就算點膠機實際出的膠比設定少一點或多一點（在容差內），熱源都還是蓋得夠，膠也不會溢出太遠。這個結論已經用細網格再算過一次確認。',
+    plain: '這組可以用。就算點膠機實際出的膠比設定少一點或多一點（在容差內），熱源都還是蓋得夠，膠不會溢出太遠，上板也壓得到墊片（膠層就是設定的間隙）；有設溫升或壓合時間上限的話也都沒超過。這個結論已經用細網格再算過一次確認。',
     todo: '按「套用」，再用透明板實際壓一片確認。',
   },
   marginal: {
@@ -40,10 +66,16 @@ export const VERDICTS = Object.freeze({
     plain: '點完一片要花的時間，超過你設定的「週期上限」。',
     todo: '提高移動速度、換粗一點的針頭，或放寬週期上限。',
   },
+  seat: {
+    label: SEAT_LABEL,
+    cls: 'no-badge',
+    plain: '壓合結束的時候，上板還沒碰到墊片，膠層比設定的間隙厚。膠層越厚，熱越難傳過去，所以就算蓋得夠、也沒溢膠，這組還是不能用。原因有兩種：保壓時間不夠長，或是膠太硬、壓合力推不動。',
+    todo: '到壓合頁把保壓時間加長（填 0 就是不限）或加大壓合力。膠量越多越難壓到位，所以也可以減少膠量。',
+  },
   narrow: {
     label: '窗口不足',
     cls: 'no-badge',
-    plain: '照建議的膠量點是合格的，但「可以用的膠量範圍」太窄。點膠機只要多出一點或少出一點膠，就會變成蓋不夠或溢太多，量產時不穩。',
+    plain: '照建議的膠量點是合格的，但「可以用的膠量範圍」太窄。點膠機只要多出一點或少出一點膠，就會變成蓋不夠、溢太多或壓不到位，量產時不穩。',
     todo: '放寬溢膠上限或降低覆蓋率目標；或把「膠量容差」改成你的設備實際會有的誤差。',
   },
   short: {
@@ -63,6 +95,24 @@ export const VERDICTS = Object.freeze({
     cls: 'no-badge',
     plain: '兩個同時出現：有的地方蓋不到，有的地方又擠出去太多。表示這種點法的膠分布不均，或是膠量一有出入就顧此失彼，光調膠量救不回來。',
     todo: '換一種圖樣或調整間距、內縮；不然就放寬其中一個目標。',
+  },
+  hot: {
+    label: hotLabel('x'),
+    cls: 'no-badge',
+    plain: '膠層的溫升比你設定的「溫升上限」多出 x 度。複核過的列，看的是最差的情況。這裡只算膠層這一段的溫升，不含散熱器和環境。',
+    todo: '覆蓋還沒滿的話就增加膠量；已經滿了，就要縮小組裝間隙、換導熱更好的膠，或放寬溫升上限。',
+  },
+  slow: {
+    label: slowLabel('x'),
+    cls: 'no-badge',
+    plain: '上板壓到墊片所花的時間，比你設定的「壓合時間上限」多出 x。間隙越薄、膠越多，最後一段會慢很多。',
+    todo: '加大壓合力、減少膠量，或放寬壓合時間上限。',
+  },
+  recheck: {
+    label: '需重新搜尋',
+    cls: 'no-badge',
+    plain: '你在搜尋之後改過目標或膠量容差。這一列照建議的膠量點是合格的，但膠量多一點、少一點時合不合格，沒有照新的條件算過，所以先不算達標。',
+    todo: '按「重新搜尋」，用新的條件再找一次。',
   },
   partial: {
     label: '未全部達標',
@@ -100,5 +150,5 @@ export function verdictGlossaryHtml(open = true) {
   const items = Object.entries(VERDICTS)
     .map(([id, v]) => `<div class="vg-item" data-verdict="${id}"><dt><span class="${v.cls}">${esc(v.label)}</span></dt><dd>${esc(v.plain)}<span class="vg-todo"><b>怎麼辦</b>${esc(v.todo)}</span></dd></div>`)
     .join('');
-  return `<details class="verdict-glossary" id="verdict-glossary"${open ? ' open' : ''}><summary><b>判定名詞解釋</b><small>「判定」欄可能出現的結果，用白話說明</small></summary><p class="vg-lead">先認識四個詞</p><dl class="vg-terms">${terms}</dl><p class="vg-lead">判定欄會出現的結果</p><dl class="vg-list">${items}</dl><p class="vg-foot">一列只顯示一個判定：同時有好幾個問題時，先顯示「${VERDICTS.needle.label}」，其次是「${VERDICTS.equipment.label}」、「${VERDICTS.cycle.label}」。游標移到表格裡的判定上，會顯示那一列實際的數字（差多少、是哪一個膠量點）。所有結果都是模擬估算，未經實機校準。</p></details>`;
+  return `<details class="verdict-glossary" id="verdict-glossary"${open ? ' open' : ''}><summary><b>判定名詞解釋</b><small>「判定」欄可能出現的結果，用白話說明</small></summary><p class="vg-lead">先認識四個詞</p><dl class="vg-terms">${terms}</dl><p class="vg-lead">判定欄會出現的結果</p><dl class="vg-list">${items}</dl><p class="vg-foot">一列只顯示一個判定：同時有好幾個問題時，先顯示「${VERDICTS.needle.label}」，其次是「${VERDICTS.equipment.label}」、「${VERDICTS.cycle.label}」、「${VERDICTS.seat.label}」，再來是覆蓋和溢膠，最後才是溫升和壓合時間。游標移到表格裡的判定上，會顯示那一列實際的數字（差多少、是哪一個膠量點）。所有結果都是模擬估算，未經實機校準。</p></details>`;
 }

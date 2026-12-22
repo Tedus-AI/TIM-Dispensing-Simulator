@@ -4,6 +4,7 @@
 //  - least coverage and highest thermal resistance: less glue into the widest gap;
 //  - most squeeze-out: more glue into the narrowest gap.
 // A drifting dispenser changes its flow at the same path and timing, so every deposit cell scales alike.
+import { judge } from './goals.js';
 
 export const TOLERANCE_DEFAULTS = Object.freeze({ dose: 0.1, gap: null });
 export const MIN_GAP = 0.02; // mm, the squeeze estimate's lower limit
@@ -37,33 +38,47 @@ export function scaledRun(run, factor) {
 /** One case's result against the goals. */
 export function toleranceRow(c, squeeze, goals) {
   const s = squeeze.summary;
-  const short = Math.max(0, goals.coverage - s.coveredPercent);
-  const over = Math.max(0, s.squeezeOutMm - goals.overflow);
-  return {
-    ...c,
-    depositedMl: s.depositedMl,
-    volumeRatio: s.volumeRatio,
-    coveredPercent: s.coveredPercent,
-    squeezeOutMm: s.squeezeOutMm,
-    voidCount: s.voidCount,
-    voidAreaMm2: s.voidAreaMm2,
-    bondLineMm: s.thermal.bondLineMm,
-    stalled: s.press?.stalled ?? null,
-    resistance: s.thermal.resistance,
-    rise: s.thermal.rise,
-    short,
-    over,
-    pass: short <= 1e-9 && over <= 1e-9,
-  };
+  return judgeRow(
+    {
+      ...c,
+      depositedMl: s.depositedMl,
+      volumeRatio: s.volumeRatio,
+      coveredPercent: s.coveredPercent,
+      squeezeOutMm: s.squeezeOutMm,
+      voidCount: s.voidCount,
+      voidAreaMm2: s.voidAreaMm2,
+      bondLineMm: s.thermal.bondLineMm,
+      gapMm: c.gap,
+      stalled: s.press ? s.press.stalled : 'unknown',
+      pressTime: s.press?.pressTime ?? null,
+      resistance: s.thermal.resistance,
+      rise: s.thermal.rise,
+    },
+    goals,
+  );
 }
+const judgeRow = (r, goals) => ({ ...r, ...judge(r, goals) });
+
+/** The same three squeezes against other goals (v3.2): what was computed does not depend on the goals. */
+export const judgeTolerance = (rows, goals) => rows.map((r) => judgeRow(r, goals));
 
 /** Worst values over the rows and whether every case passes. */
 export function toleranceVerdict(rows) {
+  const off = rows.filter((r) => !r.seated);
   return {
     pass: rows.every((r) => r.pass),
     coverage: Math.min(...rows.map((r) => r.coveredPercent)),
     overflow: Math.max(...rows.map((r) => r.squeezeOutMm)),
     rise: Math.max(...rows.map((r) => r.rise)),
+    pressTime: Math.max(...rows.map((r) => r.pressTime ?? 0)),
     resistance: Math.max(...rows.map((r) => r.resistance)),
+    // Worst miss of each goal over the cases, in the form judge() gives.
+    short: Math.max(...rows.map((r) => r.short)),
+    over: Math.max(...rows.map((r) => r.over)),
+    hot: Math.max(...rows.map((r) => r.hot)),
+    slow: Math.max(...rows.map((r) => r.slow)),
+    seated: !off.length,
+    unknown: off.length > 0 && off.every((r) => r.unknown),
+    offSpacer: off.map((r) => r.label),
   };
 }

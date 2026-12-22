@@ -1414,6 +1414,7 @@ export function estimateCompression(run, options) {
     pressTime: sq.press.time,
     holdTime: o.holdTime,
     stalled: sq.press.stalled,
+    gapMm: o.gap,
     finalGapMm: bondLine,
     peakForceN: sq.press.peakForceN,
     peakForceKgf: sq.press.peakForceN / KGF,

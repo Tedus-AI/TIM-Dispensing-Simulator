@@ -53,7 +53,7 @@ export function pageTemplate(version) {
   </div>
   <div class="scenario" id="scenario" aria-label="目前情境"></div>
   <div class="top-actions">
-    <span class="badge-warn" tabindex="0" data-tip="所有結果皆為工程假設、未經實機校準（23 °C 參考條件），供方案相對比較，不能作為量產配方或驗收依據；請以透明板或首件驗證。">工程假設 · 未校準</span>
+    <span class="badge-warn" tabindex="0" data-tip="所有結果皆為工程假設、未經實機校準（23 °C 參考條件），供方案相對比較，不能作為量產配方或驗收依據；請以透明板或首件驗證。"><span class="long">工程假設 · </span>未校準</span>
     <div class="tool-group history" role="group" aria-label="復原與重做">
       <button class="ghost icon-only" id="undo" title="復原上一個設定變更（Ctrl+Z）" disabled>${ICONS.undo}</button>
       <button class="ghost icon-only" id="redo" title="重做（Ctrl+Y）" disabled>${ICONS.redo}</button>
@@ -177,6 +177,6 @@ export function pageTemplate(version) {
 <dialog id="optimize-dialog" class="dialog wide resizable"><div class="dialog-head"><h2>自動最佳化（數值搜尋）<span class="tip" tabindex="0" role="img" aria-label="說明" data-tip="在目前條件下搜尋「膠量在 ±容差內變動仍達標、標稱膠量最少」的設定。這是模擬器上的數值搜尋，結果與模型同樣未經實機校準。視窗可拖曳右下角調整大小。">?</span></h2><button data-close class="ghost">${ICONS.close}</button></div><div id="optimize-body"></div></dialog>
 <dialog id="help-dialog" class="dialog"><div class="dialog-head"><h2>使用說明</h2><button data-close class="ghost">${ICONS.close}</button></div><div id="help-body"></div></dialog>
 <dialog id="keys-dialog" class="dialog"><div class="dialog-head"><h2>鍵盤快速鍵</h2><button data-close class="ghost">${ICONS.close}</button></div><div id="keys-body"></div></dialog>
-<div id="toast" role="status"></div>
+<div id="toast" popover="manual" role="status"></div>
 <div id="tipbox" popover="manual" role="tooltip"></div>`;
 }

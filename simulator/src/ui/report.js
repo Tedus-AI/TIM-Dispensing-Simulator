@@ -1,6 +1,7 @@
 // A one-page trial report as a self-contained HTML document (no external files): the settings that define the
 // trial, what the simulation found, the press and tolerance results, and the 3D view at the moment of export.
 // Opened in a browser it prints to PDF. Everything in it is labelled as an uncalibrated engineering estimate.
+import { goalsText, missedAll, pressTimeText, thicknessText } from './verdicts.js';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const fmt = (n, d = 2) => (Number.isFinite(n) ? Number(n).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d }) : '—');
@@ -64,22 +65,23 @@ export function buildReport(d) {
   const pr = p?.press;
   const press = p
     ? table('壓合與熱阻', [
+        d.judgement ? row('對目標判定', d.judgement.pass ? '達標' : `<b class="bad">未達標：${esc(missedAll(d.judgement))}</b>`, `目標：${goalsText(d.goals)}`) : '',
         row('壓合條件', `${fmt(pr.forceKgf, 1)} kgf、下降速度上限 ${fmt(pr.pressSpeed, 2)} mm/s`, `${d.airModeName}；網格 ${fmt(d.press.grid.cellSize, 2)} mm${pr.holdTime > 0 ? `；保壓上限 ${fmt(pr.holdTime, 0)} s` : ''}`),
         row('熱源覆蓋', `<b>${fmt(p.coveredPercent, 1)}%</b>`, `目標 ≥ ${d.goals.coverage}%`),
         row('溢出熱源', `${fmt(p.squeezeOutMm, 1)} mm`, `上限 ${d.goals.overflow} mm；熱源外 ${fmt(p.outsideMl, 3)} mL`),
-        row('夾氣', `${p.voidCount} 處、${fmt(p.voidAreaMm2, 1)} mm²`, `熱源面積的 ${fmt(p.voidPercent, 1)}%`),
-        row('膠層', `${fmt(pr.finalGapMm, pr.finalGapMm < 0.1 ? 3 : 2)} mm`, pr.stalled === 'yield' ? '壓不到墊片（降伏應力撐住壓合力）' : pr.stalled === 'time' ? '保壓時間內未壓到墊片' : `壓到墊片 ${fmt(pr.pressTime, pr.pressTime < 10 ? 1 : 0)} s`),
+        row('夾氣', `${fmt(p.voidCount, 0)} 處、${fmt(p.voidAreaMm2, 1)} mm²`, `熱源面積的 ${fmt(p.voidPercent, 1)}%`),
+        row('膠層', `${thicknessText(pr.finalGapMm)} mm`, pr.stalled === 'yield' ? '壓不到墊片（降伏應力撐住壓合力）' : pr.stalled === 'time' ? '保壓時間內未壓到墊片' : `壓到墊片，花 ${pressTimeText(pr.pressTime)}${d.goals.pressTime > 0 ? `（上限 ${pressTimeText(d.goals.pressTime)}）` : ''}`),
         row('熱阻', `${fmt(p.thermal.resistance, 4)} K/W`, `θ ${fmt(p.thermal.impedanceCm2, 3)} °C·cm²/W = 膠層 ÷ k + 接觸熱阻 ${fmt(p.thermal.contactResistance, 2)}`),
-        row('TIM 溫升', `<b>${fmt(p.thermal.rise, 2)} °C</b>`, `滿覆蓋 ${fmt(p.thermal.idealRise, 2)} °C @ ${fmt(p.thermal.power, 0)} W；一維估算`),
+        row('TIM 溫升', `<b>${fmt(p.thermal.rise, 2)} °C</b>`, `滿覆蓋 ${fmt(p.thermal.idealRise, 2)} °C @ ${fmt(p.thermal.power, 0)} W${d.goals.rise > 0 ? `；上限 ${d.goals.rise} °C` : ''}；一維估算`),
       ])
     : '<section><h2>壓合與熱阻</h2><p class="muted">匯出時尚未模擬壓合。</p></section>';
 
   const t = d.tolerance;
   const tol = t
-    ? `<section><h2>公差檢查</h2><p class="muted">膠量 ±${fmt(t.settings.dose * 100, 0)}%、間隙 ±${fmt(t.settings.gap, 2)} mm；目標：覆蓋 ≥ ${t.goals.coverage}%、溢膠 ≤ ${t.goals.overflow} mm。</p><table class="grid"><thead><tr><th>情況</th><th>膠量</th><th>間隙 mm</th><th>覆蓋 %</th><th>溢出 mm</th><th>夾氣 處</th><th>膠層 mm</th><th>溫升 °C</th><th>判定</th></tr></thead><tbody>${t.rows
+    ? `<section><h2>公差檢查</h2><p class="muted">膠量 ±${fmt(t.settings.dose * 100, 0)}%、間隙 ±${fmt(t.settings.gap, 2)} mm；目標：${esc(goalsText(t.goals))}。</p><table class="grid"><thead><tr><th>情況</th><th>膠量</th><th>間隙 mm</th><th>覆蓋 %</th><th>溢出 mm</th><th>夾氣 處</th><th>膠層 mm</th><th>溫升 °C</th><th>壓合時間</th><th>判定</th></tr></thead><tbody>${t.rows
         .map(
           (r) =>
-            `<tr><th>${esc(r.label)}</th><td>${fmt(r.dose * 100, 0)}%</td><td>${fmt(r.gap, 3)}</td><td class="${r.short > 1e-9 ? 'bad' : ''}">${fmt(r.coveredPercent, 1)}</td><td class="${r.over > 1e-9 ? 'bad' : ''}">${fmt(r.squeezeOutMm, 1)}</td><td>${r.voidCount}</td><td>${fmt(r.bondLineMm, 3)}</td><td>${fmt(r.rise, 2)}</td><td>${r.pass ? '達標' : '<b class="bad">未達標</b>'}</td></tr>`,
+            `<tr><th>${esc(r.label)}</th><td>${fmt(r.dose * 100, 0)}%</td><td>${fmt(r.gap, 3)}</td><td class="${r.short > 1e-9 ? 'bad' : ''}">${fmt(r.coveredPercent, 1)}</td><td class="${r.over > 1e-9 ? 'bad' : ''}">${fmt(r.squeezeOutMm, 1)}</td><td>${fmt(r.voidCount, 0)}</td><td class="${r.seated ? '' : 'bad'}">${fmt(r.bondLineMm, 3)}</td><td class="${r.hot > 1e-9 ? 'bad' : ''}">${fmt(r.rise, 2)}</td><td class="${r.slow > 1e-9 ? 'bad' : ''}">${pressTimeText(r.pressTime)}</td><td>${r.pass ? '達標' : `<b class="bad">${esc(missedAll(r))}</b>`}</td></tr>`,
         )
         .join('')}</tbody></table><p>${t.verdict.pass ? '公差內都達標。' : '<b class="bad">公差內有未達標的情況。</b>'}覆蓋最低 ${fmt(t.verdict.coverage, 1)}%、溢膠最多 ${fmt(t.verdict.overflow, 1)} mm、溫升最高 ${fmt(t.verdict.rise, 2)} °C。</p></section>`
     : '';

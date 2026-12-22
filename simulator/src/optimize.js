@@ -3,21 +3,24 @@ import { runTiming, steadyFlow, simulate, PARAMETER_RANGES } from './engine.js';
 import { tuneDose, driveOf, BOUNDS } from './tuning.js';
 import { planDispensePath } from './path-planning.js';
 import { stackedBead } from './stacking.js';
+import { GOAL_DEFAULTS, judge, limited, seated, tighter, sameGoals, missedLow, missedHigh } from './goals.js';
 
 /*
  * Goal-based ranking and a robust settings search for one dispensing path.
  *
- * Goal: reach a coverage target with overflow under a limit at every dose within the dispenser's drift
- * (the tolerance), using as little material as possible. Near-equal material (within 3 %) goes to the more
- * practical process. A single result "passes" when both limits hold; the rest rank by how far they miss
+ * Goal: at every dose within the dispenser's drift (the tolerance) reach a coverage target with overflow under
+ * a limit and the plate down on the spacer, and stay within the limits for temperature rise and press time when
+ * they are set (goals.js, v3.2), using as little material as possible. Near-equal material (within 3 %) goes to
+ * the more practical process. A single result "passes" when all of them hold; the rest rank by how far they miss
  * (5 % coverage short counts like 1 mm too much overflow).
  *
  * The search mirrors how a dispensing process is set up on a new part:
  *  - heat source, gap, material, acceleration, standoff and press conditions stay fixed;
  *  - path type (serpentine, spiral, star, centre line, dot), pitch, edge inset and spiral start are the
  *    geometry, each fixed or searched; a line or a dot has no pattern geometry;
- *  - for each geometry it finds the dose window: the least dose reaching the coverage target and the
- *    most dose keeping overflow under the limit. The nominal dose must keep both within the tolerance
+ *  - for each geometry it finds the dose window: the least dose reaching the coverage target (and the rise
+ *    limit) and the most dose keeping overflow under the limit with the plate still reaching the spacer (and
+ *    in time, when a press time is set). The nominal dose must keep all of it within the tolerance
  *    (default ±10 %, the usual drift of a time-pressure dispenser), so a setting is chosen for its margin,
  *    not for one lucky point;
  *  - dose is set through drive pressure (R75) or pump speed (P300) at the travel speed (gate time), and
@@ -42,7 +45,7 @@ import { stackedBead } from './stacking.js';
  * can run in parallel. Simulator-only search: as uncertain as the model it runs on.
  */
 
-export const GOAL_DEFAULTS = Object.freeze({ coverage: 95, overflow: 3 });
+export { GOAL_DEFAULTS, judge };
 export const OPTIMIZE_DEFAULTS = Object.freeze({ tolerance: 0.1, knob: 'drive', nozzle: 'auto', standoff: 'raise', cycleLimit: null, dose: [0.8, 2.5], level: 2 });
 // Nozzle height (v3.1): a result whose needle touches glue cannot be used. 'raise' lifts the nozzle in 1 mm
 // steps until it clears the glue; 'fixed' keeps the current height and such a result fails.
@@ -203,12 +206,6 @@ export function passMargin(worst, goals, cell) {
   return { overflow, coverage: worst.coveredPercent - goals.coverage, overflowNoise: cell, coverageNoise: 0.5 * cell, marginal: overflow < cell - 1e-9 };
 }
 
-export function judge(m, goals = GOAL_DEFAULTS) {
-  const short = Math.max(0, goals.coverage - m.coveredPercent);
-  const over = Math.max(0, m.squeezeOutMm - goals.overflow);
-  return { pass: short <= 1e-9 && over <= 1e-9, short, over, deficit: short / 5 + over };
-}
-
 export function compareRanked(a, b, goals = GOAL_DEFAULTS) {
   const ja = judge(a, goals);
   const jb = judge(b, goals);
@@ -233,6 +230,10 @@ export function metricsOf(run, squeeze) {
     rise: s.thermal.rise,
     cycle: run.ending.motionEnd,
     pressTime: s.press?.pressTime ?? null,
+    // Bond line the press ended on, the gap it aimed at, and what stopped it above the spacer (null: it got there).
+    bondLineMm: s.thermal.bondLineMm,
+    gapMm: s.press?.gapMm ?? null,
+    stalled: s.press ? s.press.stalled : 'unknown',
     airMode: s.press?.airMode ?? null,
   };
 }
@@ -546,8 +547,10 @@ export function screeningDoses(goals, tol, dose, count = 2) {
 /**
  * Estimated dose window from the two screening doses, only used to choose which geometries get a full
  * window: uncovered area (100 − coverage) decays exponentially with dose, bounded below by the volume
- * limit goal/100; overflow grows linearly. Ties (several geometries at the volume limit) go to the higher
- * coverage at the lower dose, then the lower overflow at the higher dose.
+ * limit goal/100; overflow grows linearly. On the spacer the rise is inversely proportional to coverage, so a
+ * rise limit is a coverage target of its own; the press time grows as a power of the dose, and a plate that
+ * reaches the spacer at one dose but not at the other stops in between. Ties (several geometries at the volume
+ * limit) go to the higher coverage at the lower dose, then the lower overflow at the higher dose.
  */
 export function estimateWindow(points, goals, tol) {
   const deficit = Math.min(...points.map((r) => judge(r, goals).deficit));
@@ -557,13 +560,16 @@ export function estimateWindow(points, goals, tol) {
     return { feasible: false, deficit, tie: [-p.coveredPercent, p.squeezeOutMm] };
   }
   const [p, q] = [pts[0], pts.at(-1)];
-  const floor = goals.coverage / 100;
+  const on = [p, q].find(seated);
+  const coverGoal = limited(goals.rise) && on ? Math.max(goals.coverage, (on.coveredPercent * on.rise) / goals.rise) : goals.coverage;
+  const floor = coverGoal / 100;
   const ua = Math.max(0.05, 100 - p.coveredPercent);
   const ub = Math.max(0.05, 100 - q.coveredPercent);
-  const u = 100 - goals.coverage;
+  const u = 100 - coverGoal;
   const beta = ub < ua ? Math.log(ub / ua) / (q.factor - p.factor) : 0;
   let fCov = null;
-  if (p.coveredPercent >= goals.coverage) fCov = beta < 0 ? Math.max(floor, Math.min(p.factor, p.factor + Math.log(u / ua) / beta)) : p.factor;
+  if (coverGoal > 100) fCov = null; // too hot even when fully covered
+  else if (p.coveredPercent >= coverGoal) fCov = beta < 0 ? Math.max(floor, Math.min(p.factor, p.factor + Math.log(u / ua) / beta)) : p.factor;
   else if (beta < 0) fCov = Math.max(floor, p.factor + Math.log(u / ua) / beta);
   const slope = (q.squeezeOutMm - p.squeezeOutMm) / (q.factor - p.factor);
   let fOvf = null;
@@ -573,8 +579,20 @@ export function estimateWindow(points, goals, tol) {
     const f = p.factor - (p.squeezeOutMm - goals.overflow) / slope;
     fOvf = f > 0 ? f : null;
   }
+  const down = downTo(p, q, goals);
+  fOvf = fOvf === null || down === null ? null : Math.min(fOvf, down);
   const nominal = fCov !== null ? fCov / (1 - tol) : null;
   return { feasible: nominal !== null && fOvf !== null && nominal * (1 + tol) <= fOvf, nominal, deficit, tie: [-p.coveredPercent, q.squeezeOutMm] };
+}
+/** Estimated most dose whose plate still reaches the spacer, in time when a press time is set; null for none. */
+function downTo(p, q, goals) {
+  if (!seated(p)) return null;
+  const limit = limited(goals.pressTime) ? goals.pressTime : Infinity;
+  if (!seated(q)) return p.pressTime > limit ? null : Math.sqrt(p.factor * q.factor);
+  if (limit === Infinity) return Infinity;
+  const power = Math.log(Math.max(q.pressTime, 1e-3) / Math.max(p.pressTime, 1e-3)) / Math.log(q.factor / p.factor);
+  if (!(power > 0)) return p.pressTime <= limit ? Infinity : null;
+  return p.factor * (limit / Math.max(p.pressTime, 1e-3)) ** (1 / power);
 }
 // Bands of `width` (fraction) from the least value, so "about the same material" is one fixed group for a
 // whole list (comparing pairs within a tolerance is not transitive and would make the order depend on the
@@ -620,6 +638,64 @@ const screenOrderFor = (list) => {
     return a.est.tie[0] - b.est.tie[0] || a.est.tie[1] - b.est.tie[1] || a.index - b.index;
   };
 };
+
+// A result whose needle touches glue cannot be used, whatever its coverage (v3.1).
+const feasible = (c) => Boolean(c.reached && c.cycleOk && c.needleClear !== false);
+// Only a result re-run on the final grid across the tolerance band can pass.
+const isPass = (c) => Boolean(c.verified && c.robust && feasible(c));
+/** The rows of a result: `candidates` in their final order, then `rest` (screened only), each with its judgement. */
+function judged(candidates, rest, goals, cycleRef) {
+  const order = resultOrder(candidates, { goals, cycleRef, settled: true });
+  return [...[...candidates].sort((a, b) => isPass(b) - isPass(a) || order(a, b)), ...rest].map((c) => ({
+    ...c,
+    ...judge(c.worst || c, goals),
+    pass: isPass(c),
+    coarsePass: !c.verified && Boolean(c.robust) && feasible(c),
+  }));
+}
+
+/**
+ * A finished search looked at with other goals, tolerance or cycle limit (v3.2): what was computed stays, every
+ * row is judged again and the rows are put in order again. The dose of each row and its window still belong to
+ * the goals of the search (`searched`), so with `changed` set a new search may find a better dose. A row that
+ * meets the new goals at its own dose, but whose doses around it were not computed for them, can neither pass
+ * nor fail and is marked `recheck`: its window was found under other goals, or the tolerance is not the one it
+ * was run across.
+ */
+export function rejudge(result, { goals = result.goals, tolerance = result.tolerance, cycleLimit = result.cycleLimit } = {}) {
+  const searched = { goals: result.goals, tolerance: result.tolerance, cycleLimit: result.cycleLimit };
+  const limit = cycleLimit > 0 ? cycleLimit : null;
+  const changed = {
+    goals: !sameGoals(goals, result.goals),
+    tolerance: Math.abs(tolerance - result.tolerance) > 1e-9,
+    cycleLimit: limit !== (result.cycleLimit > 0 ? result.cycleLimit : null),
+  };
+  if (!changed.goals && !changed.tolerance && !changed.cycleLimit) return { ...result, searched, changed: null };
+  const stricter = tighter(goals, result.goals);
+  const looser = tighter(result.goals, goals);
+  const wider = tolerance > result.tolerance + 1e-9;
+  const narrower = tolerance < result.tolerance - 1e-9;
+  const cycleRef = limit ?? CYCLE_REFERENCE;
+  const rows = result.candidates.map((c) => {
+    const met = judge(c.worst || c, goals).pass;
+    const row = { ...c, cycleOk: limit === null || c.cycle <= limit };
+    if (c.verified) {
+      // Run across the band: its worst case is known, for any goals, as long as the band is wide enough.
+      row.robust = Boolean(c.bandOk && met && !wider);
+      row.recheck = Boolean(c.bandOk && !row.robust && (met || (narrower && judge(c, goals).pass)));
+    } else {
+      row.robust = Boolean(c.robust && !stricter && !wider);
+      row.recheck = Boolean(!c.screenedOnly && !row.robust && met && (c.robust || looser || narrower));
+    }
+    if (c.worst) {
+      row.passMargin = passMargin(c.worst, goals, result.verifyCell);
+      row.marginal = row.robust && row.passMargin.marginal;
+    }
+    return row;
+  });
+  const candidates = judged(rows.filter((c) => !c.screenedOnly), rows.filter((c) => c.screenedOnly), goals, cycleRef);
+  return { ...result, goals, tolerance, cycleLimit: limit, cycleRef, candidates, best: candidates[0], searched, changed };
+}
 
 /**
  * Robust settings search (async). `options.evaluate(task)` runs one evaluation (a worker pool in the
@@ -737,18 +813,10 @@ export async function optimizeSettings(config, heat, options = {}) {
   };
   const geoOf = (c) => geometries.find((g) => gid(g) === gid(c));
 
-  // A result whose needle touches glue cannot be used, whatever its coverage (v3.1).
-  const feasible = (r) => r.reached && r.cycleOk && r.needleClear !== false;
   // Which results get checked does not look at marginal passes, so a check never triggers further checks.
   const orderFor = (list, settled = false) => resultOrder(list, { goals, cycleRef, settled });
-  // Only a result re-run on the final grid across the tolerance band can pass.
-  const isPass = (c) => Boolean(c.verified && c.robust && feasible(c));
   const assemble = (candidates, rest, complete) => {
-    const order = orderFor(candidates, true);
-    const list = [...[...candidates].sort((a, b) => isPass(b) - isPass(a) || order(a, b)), ...rest].map((c) => {
-      const j = judge(c.worst || c, goals);
-      return { ...c, ...j, pass: isPass(c), coarsePass: !c.verified && Boolean(c.robust) && feasible(c) };
-    });
+    const list = judged(candidates, rest, goals, cycleRef);
     return { goals, tolerance: tol, knob, motion, types: space.types, nozzle: o.nozzle, standoff: o.standoff, standoffBase: config.standoff, sizing, cycleLimit: o.cycleLimit, cycleRef, required, dose, space, plan, level: o.level, searchCell: o.searchCell, verifyCell: o.verifyCell, band: bandFactors.length, evaluations, candidates: list, best: list[0], complete };
   };
   const screenedRow = (s) => ({ ...rank(s.pts, goals)[0], fCov: null, fOvf: null, margin: null, robust: false, screenedOnly: true });
@@ -780,16 +848,19 @@ export async function optimizeSettings(config, heat, options = {}) {
   const rest = screened.filter((s) => !kept.includes(s)).map(screenedRow);
   o.onPartial?.(assemble([], screened.map(screenedRow), false));
 
-  // 2. Dose window of the best few: least dose reaching the coverage goal, most dose within the overflow
-  //    limit. Each edge is bisected from the tightest bracket the screening doses already give.
-  const covOk = (r) => Boolean(r && r.reached && r.coveredPercent >= goals.coverage);
-  const ovfOk = (r) => Boolean(r && r.reached && r.squeezeOutMm <= goals.overflow);
+  // 2. Dose window of the best few: least dose reaching the coverage goal (and the rise limit), most dose
+  //    within the overflow limit whose plate still reaches the spacer in time (goals.js: missedLow, missedHigh).
+  //    Each edge is bisected from the tightest bracket the screening doses already give, and remembers which
+  //    goals the first dose beyond it misses.
+  const covOk = (r) => Boolean(r && r.reached && !missedLow(r, goals).length);
+  const ovfOk = (r) => Boolean(r && r.reached && !missedHigh(r, goals).length);
   const windowOf = async ({ g, pts }) => {
     const at = (f) => evaluate(g, f, coarse, '找膠量窗口');
     const covEdge = async () => {
       let hi = Math.min(...pts.filter(covOk).map((r) => r.factor));
       if (!Number.isFinite(hi)) {
-        if (!covOk(await at(dose[1]))) return { f: null };
+        const top = await at(dose[1]);
+        if (!covOk(top)) return { f: null, by: top ? missedLow(top, goals) : [] };
         hi = dose[1];
       }
       let lo = Math.max(...pts.filter((r) => !covOk(r) && r.factor < hi).map((r) => r.factor));
@@ -802,12 +873,14 @@ export async function optimizeSettings(config, heat, options = {}) {
         if (covOk(await at(m))) hi = m;
         else lo = m;
       }
-      return { f: hi };
+      const below = await at(lo);
+      return { f: hi, by: below ? missedLow(below, goals) : [] };
     };
     const ovfEdge = async () => {
       let lo = Math.max(...pts.filter(ovfOk).map((r) => r.factor));
       if (!Number.isFinite(lo)) {
-        if (!ovfOk(await at(dose[0]))) return { f: null };
+        const least = await at(dose[0]);
+        if (!ovfOk(least)) return { f: null, by: least ? missedHigh(least, goals) : [] };
         lo = dose[0];
       }
       let hi = Math.min(...pts.filter((r) => !ovfOk(r) && r.factor > lo).map((r) => r.factor));
@@ -820,7 +893,8 @@ export async function optimizeSettings(config, heat, options = {}) {
         if (ovfOk(await at(m))) lo = m;
         else hi = m;
       }
-      return { f: lo };
+      const above = await at(hi);
+      return { f: lo, by: above ? missedHigh(above, goals) : [] };
     };
     const [cov, ovf] = await Promise.all([covEdge(), ovfEdge()]);
     const fCov = cov.f;
@@ -847,7 +921,7 @@ export async function optimizeSettings(config, heat, options = {}) {
     const short = all.filter((x) => !x.reached && x.depositedMl < required * x.factor);
     const capFactor = short.length ? Math.max(...short.map((x) => x.depositedMl / required)) : null;
     const supportedTol = windowed ? (fOvf - fCov) / (fOvf + fCov) : null;
-    return r ? { ...r, fCov, fOvf, margin, supportedTol, capFactor, fCovAtMin: Boolean(cov.atMin), robust: margin !== null && margin >= tol - 1e-9 } : null;
+    return r ? { ...r, fCov, fOvf, lowBy: cov.by ?? [], highBy: ovf.by ?? [], margin, supportedTol, capFactor, fCovAtMin: Boolean(cov.atMin), robust: margin !== null && margin >= tol - 1e-9 } : null;
   };
   const windowed = [];
   await Promise.all(
@@ -892,22 +966,29 @@ export async function optimizeSettings(config, heat, options = {}) {
       if (!(needed > height + 1e-9)) break;
       floor = needed;
     }
-    if (!band.length) return { ...c, verified: true, robust: false };
+    if (!band.length) return { ...c, verified: true, robust: false, bandOk: false };
     const nominal = band.find((r) => Math.abs(r.factor - c.factor) < 1e-9) || c;
     const worst = {
       coveredPercent: Math.min(...band.map((r) => r.coveredPercent)),
       squeezeOutMm: Math.max(...band.map((r) => r.squeezeOutMm)),
       voidAreaMm2: Math.max(...band.map((r) => r.voidAreaMm2)),
+      rise: Math.max(...band.map((r) => r.rise)),
+      pressTime: Math.max(...band.map((r) => r.pressTime ?? 0)),
+      bondLineMm: Math.max(...band.map((r) => r.bondLineMm)),
+      gapMm: band[0].gapMm,
+      stalled: band.map((r) => r.stalled).find((v) => v !== null) ?? null,
     };
     const clear = band.every((r) => r.needleClear !== false);
-    const ok = band.length === bandFactors.length && band.every((r) => r.reached) && clear && worst.coveredPercent >= goals.coverage && worst.squeezeOutMm <= goals.overflow;
+    // What the goals do not decide: every dose computed, laid and clear of the needle.
+    const bandOk = band.length === bandFactors.length && band.every((r) => r.reached) && clear;
+    const ok = bandOk && judge(worst, goals).pass;
     // Every dose of the check, for the page to show where a goal was missed and which doses the equipment
     // could not lay (capped) or only by leaving the drive (fallback to the travel speed or gate time).
-    const bandPoints = band.map((r) => ({ shift: r.factor / c.factor - 1, factor: r.factor, laid: r.depositedMl / required, depositedMl: r.depositedMl, coveredPercent: r.coveredPercent, squeezeOutMm: r.squeezeOutMm, voidAreaMm2: r.voidAreaMm2, reached: r.reached, capped: !r.reached && r.depositedMl < required * r.factor, fallback: Boolean(r.fallback), standoff: r.settings.standoff, needleClear: r.needleClear !== false }));
+    const bandPoints = band.map((r) => ({ shift: r.factor / c.factor - 1, factor: r.factor, laid: r.depositedMl / required, depositedMl: r.depositedMl, coveredPercent: r.coveredPercent, squeezeOutMm: r.squeezeOutMm, voidAreaMm2: r.voidAreaMm2, rise: r.rise, pressTime: r.pressTime, bondLineMm: r.bondLineMm, gapMm: r.gapMm, stalled: r.stalled, reached: r.reached, capped: !r.reached && r.depositedMl < required * r.factor, fallback: Boolean(r.fallback), standoff: r.settings.standoff, needleClear: r.needleClear !== false }));
     const capped = bandPoints.filter((p) => p.capped);
     const capFactor = capped.length ? Math.max(...capped.map((p) => p.laid)) : c.capFactor;
     const passMarginOf = passMargin(worst, goals, o.verifyCell);
-    return { ...c, ...nominal, fCov: c.fCov, fOvf: c.fOvf, margin: c.margin, supportedTol: c.supportedTol, fCovAtMin: c.fCovAtMin, worst, bandPoints, capFactor, headroom: band.every((r) => !r.fallback), needleClear: clear, verified: true, robust: ok, passMargin: passMarginOf, marginal: ok && passMarginOf.marginal };
+    return { ...c, ...nominal, fCov: c.fCov, fOvf: c.fOvf, lowBy: c.lowBy, highBy: c.highBy, margin: c.margin, supportedTol: c.supportedTol, fCovAtMin: c.fCovAtMin, worst, bandPoints, capFactor, headroom: band.every((r) => !r.fallback), needleClear: clear, verified: true, bandOk, robust: ok, passMargin: passMarginOf, marginal: ok && passMarginOf.marginal };
   };
   for (;;) {
     candidates.sort(orderFor(candidates));

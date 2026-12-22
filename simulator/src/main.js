@@ -6,14 +6,16 @@ import { MATERIALS } from './materials.js';
 import { DispenseScene, VIEW_LABELS } from './scene.js';
 import { HARDWARE_REFERENCES } from './hardware-reference.js';
 import { estimateCompression, squeezeRheology, PRESS_DEFAULTS } from './compression.js';
-import { GOAL_DEFAULTS, OPTIMIZE_DEFAULTS, SEARCH_LEVELS, SEARCH_PATTERNS, VARS_DEFAULT, TYPE_LABEL, DIRECTION_LABEL, CYCLE_REFERENCE, NOZZLE_PRESETS, STANDOFF_STEP, STANDOFF_MAX, standoffMode, ropeHeight, levelOf, planSearch, searchSpace, autoRanges, currentPathLength, nozzleMode, nearestNeedle, gaugeTable, estimateSeconds, screeningDoses, optimizeSettings, judge, rank, metricsOf, beadMatch, needleLabel } from './optimize.js';
+import { SEARCH_LEVELS, SEARCH_PATTERNS, VARS_DEFAULT, TYPE_LABEL, DIRECTION_LABEL, CYCLE_REFERENCE, NOZZLE_PRESETS, STANDOFF_STEP, STANDOFF_MAX, standoffMode, ropeHeight, levelOf, planSearch, searchSpace, autoRanges, currentPathLength, nozzleMode, nearestNeedle, gaugeTable, estimateSeconds, screeningDoses, optimizeSettings, rejudge, judge, rank, metricsOf, beadMatch, needleLabel } from './optimize.js';
 import { tuneDose, driveOf } from './tuning.js';
 import { pageTemplate, ICONS, PATTERN_ICONS, PATTERN_NAMES } from './ui/template.js';
 import { stackedBead } from './stacking.js';
 import { fitSqueeze, plasticLimitMm } from './calibration.js';
-import { TOLERANCE_DEFAULTS, toleranceCases, scaledRun, toleranceRow, toleranceVerdict, defaultGapTolerance } from './tolerance.js';
+import { toleranceCases, scaledRun, toleranceRow, toleranceVerdict, judgeTolerance, defaultGapTolerance } from './tolerance.js';
+import { limited, missedLow, missedHigh } from './goals.js';
+import { readSettings, readScenario, readGoals, readTolerance, readDose, readSpeed, readOptimizer } from './settings-check.js';
 import { buildReport } from './ui/report.js';
-import { VERDICTS, missLabel, verdictGlossaryHtml } from './ui/verdicts.js';
+import { VERDICTS, GOAL_TEXT, goalsText, hotLabel, missedAll, missedAmount, pressTimeText, slowLabel, thicknessText, verdictGlossaryHtml } from './ui/verdicts.js';
 import { drawChart, moveCursor, CHARTS } from './ui/chart.js';
 
 // ───────────────────────── helpers ─────────────────────────
@@ -33,11 +35,13 @@ const store = {
       return null;
     }
   },
+  /** Returns whether it was kept: the browser refuses in private mode or when its space is used up. */
   set(k, v) {
     try {
       localStorage.setItem(k, v);
+      return true;
     } catch {
-      /* private mode */
+      return false;
     }
   },
 };
@@ -75,7 +79,7 @@ function migrateOptOptions(saved) {
     delete o.nozzle;
     if (o.vars) o.vars = Object.fromEntries(Object.entries(o.vars).filter(([k]) => k !== 'speed'));
   }
-  return { ...OPTIMIZE_DEFAULTS, ...o, version: 18 };
+  return { ...readOptimizer(o), version: 18 };
 }
 const S = {
   config: null,
@@ -95,16 +99,18 @@ const S = {
   press: null,
   pressBaseline: null,
   pressAnim: null,
-  dose: { ...DOSE_DEFAULTS, ...(readJson('tim-dose') || {}) },
+  dose: readDose(readJson('tim-dose'), DOSE_DEFAULTS),
   busy: false,
-  goals: { ...GOAL_DEFAULTS, ...(readJson('tim-goals') || {}) },
-  scenarios: readJson('tim-scenarios') || [],
+  goals: readGoals(readJson('tim-goals')),
+  scenarios: [],
+  scenariosUnread: [], // saved scenarios this version cannot read: not listed, but kept in the browser as they are
+  scenariosSaved: true, // false: the browser refused to keep the list, it only lives in this tab
   optimize: null,
   optOptions: migrateOptOptions(readJson('tim-opt')),
   optCal: null,
-  optSpeed: readJson('tim-opt-speed') || { ratio: 1, runs: 0 },
+  optSpeed: readSpeed(readJson('tim-opt-speed')),
   // Tolerance check (dose ± fraction, gap ± mm; null gap = 10 % of the gap) and its last result.
-  tol: { ...TOLERANCE_DEFAULTS, ...(readJson('tim-tol') || {}) },
+  tol: readTolerance(readJson('tim-tol')),
   tolCheck: null,
   // Undo / redo: snapshots of { config, heat, pattern } as JSON, `at` the current one.
   history: { list: [], at: -1 },
@@ -183,9 +189,15 @@ document.documentElement.dataset.theme = theme;
 function toast(text, kind = '') {
   const t = $('#toast');
   t.textContent = text;
+  // In the browser's top layer, opened again each time: an open dialog would otherwise cover and blur it.
+  if (canPopover) {
+    if (t.matches(':popover-open')) t.hidePopover();
+    t.showPopover();
+  }
   t.className = `visible ${kind}`;
   clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => (t.className = ''), 4200);
+  // Longer messages stay longer (about nine characters a second).
+  toast.timer = setTimeout(() => (t.className = ''), Math.max(4200, text.length * 110));
 }
 
 // One busy indicator on the stage for every background calculation: what is running, how far, and a way out.
@@ -358,23 +370,28 @@ function renderHistory() {
 /** The settings as they are saved between visits. An imported workpiece mesh is not stored: its box remains. */
 function persistSession() {
   const config = S.config.workpieceKind === 'plate' ? S.config : { ...S.config, workpieceKind: 'plate', workpieceFile: null };
-  store.set('tim-session', JSON.stringify({ version: VERSION, config, heat: S.heat, pattern: S.pattern, tab: S.tab }));
+  const kept = store.set('tim-session', JSON.stringify({ version: VERSION, config, heat: S.heat, pattern: S.pattern, tab: S.tab }));
   const note = $('#saved-note');
   if (note) {
+    note.textContent = kept ? '已自動保存' : '沒有自動保存';
+    note.title = kept ? '設定會自動存在這台電腦的瀏覽器，下次開啟時接著用' : '瀏覽器不讓網頁存資料（儲存空間已滿或無痕視窗），重新整理後設定會不見；請用結果卡最下方的「配置 JSON」匯出備份';
+    note.classList.toggle('failed', !kept);
     note.classList.remove('pulse');
     void note.offsetWidth; // restart the animation
     note.classList.add('pulse');
   }
 }
+const settingDefaults = () => ({ heat: DEFAULT_HEAT(), pattern: DEFAULT_PATTERN() });
 /** Apply saved settings (a session, a history step, an exported configuration). Returns whether it worked. */
 function applySettings(x, { record = true, silent = false } = {}) {
   const before = { heat: S.heat, pattern: S.pattern };
-  const c = x.config;
-  if (!c || !['putty', 'grease'].includes(c.material) || !['R75', 'P300'].includes(c.architecture)) return false;
-  S.heat = { ...DEFAULT_HEAT(), ...(x.heat || x.heatSource || {}) };
-  S.pattern = { ...DEFAULT_PATTERN(), ...(x.pattern || {}) };
-  // Settings added after it was saved take their defaults; a mesh that is no longer loaded becomes its box.
-  const base = { ...fromRegistry(registry, c.material, c.architecture), ...structuredClone(c) };
+  // Only known fields of the right type and range get in; settings added after it was saved take their defaults.
+  const read = readSettings(x, registry, settingDefaults());
+  if (!read) return false;
+  S.heat = read.heat;
+  S.pattern = read.pattern;
+  // A mesh that is no longer loaded becomes its box.
+  const base = read.config;
   if (base.workpieceKind !== 'plate' && !scene.imported) Object.assign(base, { workpieceKind: 'plate', workpieceFile: null });
   if (tryRecompute(base, { record, silent })) return true;
   S.heat = before.heat;
@@ -415,10 +432,10 @@ function switchProfile(material, architecture) {
 const TAGS = { tds: ['TDS', 'tag-tds'], derived: ['推導', 'tag-derived'], ai: ['AI 初估', 'tag-ai'], geo: ['幾何', 'tag-geo'], spec: ['原廠', 'tag-tds'] };
 function num({ bind, label, value, unit = '', min, max, tag, hint, disabled, step = 'any' }) {
   const [t, cls] = TAGS[tag] || [tag, 'tag-ai'];
-  return `<label class="field${disabled ? ' disabled' : ''}"><span class="lbl">${label}${tag ? `<em class="tag ${cls}">${t}</em>` : ''}${tip(hint)}</span><span class="input"><input type="number" data-bind="${bind}" value="${clean(value)}" min="${min}" max="${max}" step="${step}" ${disabled ? 'disabled' : ''} aria-label="${esc(label)}"><b>${unit}</b></span></label>`;
+  return `<label class="field${disabled ? ' disabled' : ''}"><span class="lbl">${label}${tag ? `<em class="tag ${cls}">${t}</em>` : ''}${tip(hint)}</span><span class="input"><input type="number" data-bind="${bind}" value="${esc(clean(value) ?? '')}" min="${min}" max="${max}" step="${step}" ${disabled ? 'disabled' : ''} aria-label="${esc(label)}"><b>${unit}</b></span></label>`;
 }
 function select({ bind, id, label, value, options, hint }) {
-  return `<label class="field"><span class="lbl">${label}${tip(hint)}</span><select ${bind ? `data-bind="${bind}"` : ''} ${id ? `id="${id}"` : ''}>${options.map(([v, t]) => `<option value="${v}" ${String(v) === String(value) ? 'selected' : ''}>${t}</option>`).join('')}</select></label>`;
+  return `<label class="field"><span class="lbl">${label}${tip(hint)}</span><select ${bind ? `data-bind="${bind}"` : ''} ${id ? `id="${id}"` : ''}>${options.map(([v, t]) => `<option value="${esc(v)}" ${String(v) === String(value) ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></label>`;
 }
 // The gauge closest to a bore, only when the bore is within the gauge range (else empty).
 const gaugeNear = (d) => (d >= 0.2 && d <= 4.3 ? nearestNeedle(d).label : '');
@@ -1149,7 +1166,8 @@ function renderResults() {
   const p = S.press?.result.summary;
   const stale = S.press?.stale;
   const ratio = e.endToMiddleRatio;
-  const coverClass = (v) => (v >= 95 ? 'good' : v >= 80 ? 'warn' : 'bad');
+  // Against the goals set in the scenario and optimiser windows, like every other verdict (v3.2).
+  const coverClass = (v) => (v >= S.goals.coverage ? 'good' : v >= S.goals.coverage - 15 ? 'warn' : 'bad');
   const ring = (pct) => {
     const r = 34;
     const L = 2 * Math.PI * r;
@@ -1177,10 +1195,10 @@ function renderResults() {
     <div class="sec-head"><span class="eyebrow">壓合 · 熱阻估算${tip('以完整試驗的沉積分布，估算透明板定力壓到墊片後的覆蓋、夾氣、溢膠與熱阻（未經透明板校準）。壓合條件在「⑤ 壓合」分頁。')}</span>${S.press ? `<span class="pill ${stale ? 'pill-warn' : ''}">${stale ? '設定已變更' : `${fmt(S.press.settings.gap, 2)} mm · ${AIR_MODE_SHORT[S.press.settings.airMode]}`}</span>` : ''}</div>
     ${
       p && !stale
-        ? `<div class="press-grid">${ring(p.coveredPercent)}<div class="press-sum"><b>熱源等效覆蓋</b><span>沉積 ${fmt(p.depositedMl, 3)} mL = 間隙體積 ${fmt(p.volumeRatio, 2)}×</span><span>${esc(p.material)} · k ${p.thermal.conductivity} W/m·K</span></div></div><div class="kpis">
+        ? `<div class="press-grid">${ring(p.coveredPercent)}<div class="press-sum"><b>熱源等效覆蓋</b><span>沉積 ${fmt(p.depositedMl, 3)} mL = 間隙體積 ${fmt(p.volumeRatio, 2)}×</span><span>${esc(p.material)} · k ${p.thermal.conductivity} W/m·K</span></div></div><p class="goal-line">${verdict(metricsOf(run, S.press.result))}<span>目標：${esc(goalsText(S.goals))}${tip('在「情境比較」或「自動最佳化」視窗可以改目標，改了這裡就跟著重新判定。')}</span></p><div class="kpis">
           ${kpi('夾氣區', p.voidCount, '處', p.voidCount ? `${fmt(p.voidAreaMm2, 1)} mm² · ${fmt(p.voidPercent, 1)}%` : '未偵測到', p.voidCount ? 'bad' : 'good')}
-          ${kpi('溢出熱源', fmt(p.squeezeOutMm, 1), 'mm', `熱源外 ${fmt(p.outsideMl, 3)} mL`, p.squeezeOutMm > 3 ? 'warn' : '')}
-          ${kpi('TIM 溫升', fmt(p.thermal.rise, 2), '°C', `滿覆蓋 ${fmt(p.thermal.idealRise, 2)} °C @ ${fmt(p.thermal.power, 0)} W`, p.thermal.rise > p.thermal.idealRise * 1.1 ? 'warn' : '')}
+          ${kpi('溢出熱源', fmt(p.squeezeOutMm, 1), 'mm', `熱源外 ${fmt(p.outsideMl, 3)} mL`, p.squeezeOutMm > S.goals.overflow ? 'warn' : '')}
+          ${kpi('TIM 溫升', fmt(p.thermal.rise, 2), '°C', `滿覆蓋 ${fmt(p.thermal.idealRise, 2)} °C @ ${fmt(p.thermal.power, 0)} W`, p.thermal.rise > p.thermal.idealRise * 1.1 || (limited(S.goals.rise) && p.thermal.rise > S.goals.rise) ? 'warn' : '')}
           ${kpi('熱阻', fmt(p.thermal.resistance, 4), 'K/W', `θ ${fmt(p.thermal.impedanceCm2, 3)} °C·cm²/W`)}
         </div>
         ${pressKpis(p.press)}
@@ -1305,6 +1323,8 @@ $('#results').addEventListener('change', async (e) => {
     try {
       const data = JSON.parse(await el.files[0].text());
       if (!data?.config) throw new Error('檔案裡沒有配置（需要本工具匯出的「配置 JSON」）');
+      const { problems } = readSettings(data, registry, settingDefaults()) ?? { problems: ['config 缺少可用的膠材或出膠架構'] };
+      if (problems.length) throw new Error(`檔案有 ${problems.length} 個欄位不對，沒有套用（${problems.slice(0, 3).join('；')}${problems.length > 3 ? '…' : ''}）`);
       if (!applySettings(data)) throw new Error('配置無法套用，請確認是本工具匯出的檔案');
       toast(`已匯入配置${data.version && data.version !== VERSION ? `（由 v${data.version} 匯出，新增的欄位取預設值）` : ''}`, 'ok');
     } catch (err) {
@@ -1317,25 +1337,31 @@ $('#results').addEventListener('change', async (e) => {
 // ───────────────────────── tolerance check ─────────────────────────
 // Worst case over the dose and gap tolerances: three squeezes (nominal, lean, rich) on a small worker pool.
 const tolGap = () => S.tol.gap ?? defaultGapTolerance(S.heat.gap);
-function toleranceHtml() {
+/** The last check against the goals as they are now: the three squeezes do not depend on the goals. */
+function toleranceView() {
   const t = S.tolCheck;
-  const g = S.goals;
+  if (!t || t.stale) return null;
+  const rows = judgeTolerance(t.rows, S.goals);
+  return { settings: t.settings, goals: S.goals, rows, verdict: toleranceVerdict(rows) };
+}
+function toleranceHtml() {
+  const t = toleranceView();
   const dosePct = Math.round(S.tol.dose * 1000) / 10;
-  const head = `<div class="tol-head"><b>公差檢查${tip(`量產時膠量和間隙都會變動，兩者一起決定需要的膠量（熱源面積 × 間隙）：\n・膠少・間隙大：覆蓋最差、膠層最厚，熱阻最高；\n・膠多・間隙小：溢膠最多。\n這裡用目前的點膠設定，把每一段的膠量同比例增減（點膠機流量漂移），在三種間隙各壓一次，和目標（覆蓋 ≥ ${g.coverage}%、溢膠 ≤ ${g.overflow} mm，可在「情境比較」或「自動最佳化」修改）比較。\n間隙公差留空時取間隙的 10%（目前 ±${fmt(defaultGapTolerance(S.heat.gap), 2)} mm）：請填墊片、凸台與平面度的公差疊加。`)}</b><button class="chip-btn" id="tol-run">${ICONS.ruler}${t && !t.stale ? '重新檢查' : '檢查'}</button></div><div class="tol-inputs"><label>膠量 ± <input type="number" data-tol="dose" value="${dosePct}" min="0" max="40" step="any" aria-label="膠量公差"> %</label><label>間隙 ± <input type="number" data-tol="gap" value="${S.tol.gap ?? ''}" placeholder="${fmt(defaultGapTolerance(S.heat.gap), 2)}" min="0" max="5" step="any" aria-label="間隙公差"> mm</label></div>`;
-  if (!t || t.stale) return `<div class="tol-box">${head}${t?.stale ? '<p class="note">設定已變更，請重新檢查。</p>' : ''}</div>`;
+  const head = `<div class="tol-head"><b>公差檢查${tip(`量產時膠量和間隙都會變動，兩者一起決定需要的膠量（熱源面積 × 間隙）：\n・膠少・間隙大：覆蓋最差、膠層最厚，熱阻最高；\n・膠多・間隙小：溢膠最多，也最難壓到墊片。\n這裡用目前的點膠設定，把每一段的膠量同比例增減（點膠機流量漂移），在三種間隙各壓一次，和目標（${goalsText(S.goals)}，可在「情境比較」或「自動最佳化」修改）比較。\n間隙公差留空時取間隙的 10%（目前 ±${fmt(defaultGapTolerance(S.heat.gap), 2)} mm）：請填墊片、凸台與平面度的公差疊加。`)}</b><button class="chip-btn" id="tol-run">${ICONS.ruler}${t ? '重新檢查' : '檢查'}</button></div><div class="tol-inputs"><label>膠量 ± <input type="number" data-tol="dose" value="${dosePct}" min="0" max="40" step="any" aria-label="膠量公差"> %</label><label>間隙 ± <input type="number" data-tol="gap" value="${S.tol.gap ?? ''}" placeholder="${fmt(defaultGapTolerance(S.heat.gap), 2)}" min="0" max="5" step="any" aria-label="間隙公差"> mm</label></div>`;
+  if (!t) return `<div class="tol-box">${head}${S.tolCheck?.stale ? '<p class="note">設定已變更，請重新檢查。</p>' : ''}</div>`;
   const v = t.verdict;
-  const cell = (ok, text) => `<td class="${ok ? '' : 'bad'}">${text}</td>`;
+  const cell = (ok, text, note = '') => `<td class="${ok ? '' : 'bad'}" ${note ? `data-tip="${esc(note)}" tabindex="0"` : ''}>${text}</td>`;
+  const seatNote = (r) => (r.seated ? `壓到墊片，花 ${pressTimeText(r.pressTime)}` : r.stalled === 'yield' ? '壓不到墊片：降伏應力撐住了壓合力' : '保壓時間內還沒壓到墊片');
   const rows = t.rows
     .map(
       (r) =>
-        `<tr><th scope="row">${r.label}<small>${fmt(r.dose * 100, 0)}%・${fmt(r.gap, r.gap < 0.1 ? 3 : 2)} mm</small></th>${cell(r.short <= 1e-9, fmt(r.coveredPercent, 1))}${cell(r.over <= 1e-9, fmt(r.squeezeOutMm, 1))}<td class="${r.voidCount ? 'warn' : ''}">${r.voidCount}</td><td class="${r.stalled ? 'warn' : ''}" ${r.stalled ? `data-tip="${r.stalled === 'yield' ? '壓不到墊片：降伏應力撐住了壓合力' : '保壓時間內還沒壓到墊片'}" tabindex="0"` : ''}>${fmt(r.bondLineMm, r.bondLineMm < 0.1 ? 3 : 2)}</td><td>${fmt(r.rise, 2)}</td></tr>`,
+        `<tr><th scope="row">${r.label}<small>${fmt(r.dose * 100, 0)}%・${thicknessText(r.gap)} mm</small></th>${cell(r.short <= 1e-9, fmt(r.coveredPercent, 1))}${cell(r.over <= 1e-9, fmt(r.squeezeOutMm, 1))}<td class="${r.voidCount ? 'warn' : ''}">${r.voidCount}</td>${cell(r.seated && r.slow <= 1e-9, thicknessText(r.bondLineMm), seatNote(r))}${cell(r.hot <= 1e-9, fmt(r.rise, 2))}</tr>`,
     )
     .join('');
   const nominal = t.rows[0];
-  const verdict = v.pass
-    ? `<span class="ok-badge">公差內都達標</span>`
-    : `<span class="no-badge">${[v.coverage < g.coverage ? `覆蓋最低 ${fmt(v.coverage, 1)}%` : '', v.overflow > g.overflow ? `溢膠最多 ${fmt(v.overflow, 1)} mm` : ''].filter(Boolean).join('・')}</span>`;
-  return `<div class="tol-box">${head}<table class="tol"><thead><tr><th></th><th>覆蓋<small>%</small></th><th>溢出<small>mm</small></th><th>夾氣<small>處</small></th><th>膠層<small>mm</small></th><th>溫升<small>°C</small></th></tr></thead><tbody>${rows}</tbody></table><p class="tol-verdict">${verdict}<span>溫升最高 ${fmt(v.rise, 2)} °C（標稱 ${fmt(nominal.rise, 2)} °C，+${fmt((v.rise / nominal.rise - 1) * 100, 0)}%）</span></p></div>`;
+  const verdict = v.pass ? '<span class="ok-badge">公差內都達標</span>' : `<span class="no-badge">${esc(missedAll(v))}</span>`;
+  const more = nominal.rise > 0 && Number.isFinite(v.rise) ? `，+${fmt((v.rise / nominal.rise - 1) * 100, 0)}%` : '';
+  return `<div class="tol-box">${head}<table class="tol"><thead><tr><th></th><th>覆蓋<small>%</small></th><th>溢出<small>mm</small></th><th>夾氣<small>處</small></th><th>膠層<small>mm</small></th><th>溫升<small>°C</small></th></tr></thead><tbody>${rows}</tbody></table><p class="tol-verdict">${verdict}<span>溫升最高 ${fmt(v.rise, 2)} °C（標稱 ${fmt(nominal.rise, 2)} °C${more}）</span></p></div>`;
 }
 async function runTolerance() {
   if (S.busy) return;
@@ -1358,10 +1384,10 @@ async function runTolerance() {
     );
     if (run !== S.run || JSON.stringify(heat) !== JSON.stringify(S.heat)) return toast('計算期間設定已變更，請重新檢查');
     const rows = cases.map((c, i) => toleranceRow(c, results[i], S.goals));
-    S.tolCheck = { rows, verdict: toleranceVerdict(rows), settings, goals: { ...S.goals }, stale: false };
+    S.tolCheck = { rows, settings, stale: false };
     renderResults();
-    const v = S.tolCheck.verdict;
-    toast(v.pass ? `公差內都達標：覆蓋最低 ${fmt(v.coverage, 1)}%、溢膠最多 ${fmt(v.overflow, 1)} mm` : `公差內有未達標的情況：覆蓋最低 ${fmt(v.coverage, 1)}%、溢膠最多 ${fmt(v.overflow, 1)} mm`, v.pass ? 'ok' : 'error');
+    const v = toleranceVerdict(rows);
+    toast(`${v.pass ? '公差內都達標' : `公差內有未達標的情況（${missedAll(v)}）`}：覆蓋最低 ${fmt(v.coverage, 1)}%、溢膠最多 ${fmt(v.overflow, 1)} mm`, v.pass ? 'ok' : 'error');
   } catch (e) {
     if (e.message !== CANCELLED) toast(`公差檢查失敗：${e.message}`, 'error');
     else toast('已取消公差檢查');
@@ -1472,7 +1498,7 @@ $('#scrubber').oninput = (e) => {
 };
 // Keyboard: playback, time steps, tabs and the main actions. Never while typing in a field or inside a dialog.
 const SHORTCUTS = [
-  ['空白鍵', '播放／暫停'],
+  ['空白鍵', '播放／暫停（用 Tab 移到按鈕上時，則是按下那個按鈕）'],
   ['← / →', '後退／前進 0.05 s（加 Shift：0.5 s）'],
   ['Home / End', '回到起點／跳到結束（3D 畫面取得焦點時 Home 為重設視角）'],
   ['1 – 5', '切換分頁：熱源工件、膠材設備、路徑、收尾、壓合'],
@@ -1494,8 +1520,17 @@ function seekBy(dt) {
   S.time = Math.max(0, Math.min(S.run.duration, S.time + dt));
   renderState();
 }
+// Space and Enter belong to a control reached with the keyboard: a focused button must do what it says. A button
+// that was clicked keeps the focus too; there Space still plays, as before, instead of pressing it again.
+const PRESSABLE = 'button, summary, a[href], [role="button"]';
+let lastInput = 'key';
+let focusBy = 'key';
+document.addEventListener('pointerdown', () => (lastInput = focusBy = 'pointer'), true);
+document.addEventListener('keydown', () => (lastInput = 'key'), true);
+document.addEventListener('focusin', () => (focusBy = lastInput), true);
 document.addEventListener('keydown', (e) => {
   if (e.target.closest('input, select, textarea, dialog') || e.altKey) return;
+  if ((e.code === 'Space' || e.key === 'Enter') && focusBy === 'key' && e.target.closest(PRESSABLE)) return;
   const key = e.key.toLowerCase();
   if (e.ctrlKey || e.metaKey) {
     if (key === 'z' && !e.shiftKey) stepHistory(-1);
@@ -1698,24 +1733,65 @@ $$('[data-press-color]').forEach((b) =>
 );
 
 // ───────────────────────── goals, scenarios and optimisation ─────────────────────────
-// Goal: coverage ≥ target and overflow ≤ limit with the least material (ranking in optimize.js).
-const goalControls = () =>
-  `<div class="goal-controls"><label>覆蓋率目標 <input type="number" data-goal="coverage" value="${S.goals.coverage}" min="50" max="100" step="any"> %</label><label>溢膠上限 <input type="number" data-goal="overflow" value="${S.goals.overflow}" min="0" max="50" step="any"> mm</label>${tip('達標＝覆蓋 ≥ 目標且溢膠 ≤ 上限；達標者膠量越少排越前，未達標者依差距排序（覆蓋差 5% 約等於溢膠多 1 mm）。')}</div>`;
+// Goals (goals.js): coverage, overflow and the plate on the spacer always; rise and press time when set. The
+// least material wins among the results that meet them (ranking in optimize.js).
+const goalControls = () => {
+  const g = S.goals;
+  const field = (key, label, unit, attrs, note = '') => `<label>${label}${note ? tip(note) : ''} <input type="number" data-goal="${key}" value="${esc(g[key] ?? '')}" step="any" ${attrs}> ${unit}</label>`;
+  return `<div class="goal-controls">${field('coverage', '覆蓋率目標', '%', 'min="50" max="100"')}${field('overflow', '溢膠上限', 'mm', 'min="0" max="50"')}${field('rise', '溫升上限', '°C', 'min="0.01" max="1000" placeholder="不限"', '膠層這一段的溫升（膠層厚度、覆蓋與接觸熱阻，乘上元件功耗），不含散熱器與環境。留空＝不限。')}${field('pressTime', '壓合時間上限', 's', 'min="1" max="86400" placeholder="不限"', '上板從接觸膠到碰到墊片所花的時間。間隙越薄、膠越多，最後一段越慢，可能要好幾個小時。留空＝不限。\n和壓合頁的「保壓時間上限」不同：那個是壓到時間就停，膠層會停在比較厚的地方；這裡是只接受來得及壓到墊片的設定。')}${tip('達標＝覆蓋 ≥ 目標、溢膠 ≤ 上限、膠層壓到墊片（等於設定的間隙），有填溫升與壓合時間上限時也要符合。改了目標，所有判定會立刻重算。\n達標者膠量越少排越前；未達標者依差距排序：覆蓋差 5% 約等於溢膠多 1 mm，也約等於膠層、溫升或壓合時間超出 20%。')}</div>`;
+};
+const UNKNOWN_SEAT_NOTE = '這個情境是舊版存的，沒有記錄膠層有沒有壓到墊片，也無法從溫升反推，所以不能算達標。請「載入」後重新模擬壓合，再存一次。';
 function verdict(m) {
   const j = judge(m, S.goals);
   if (j.pass) return '<span class="ok-badge">達標</span>';
-  const why = [j.short > 0 ? `覆蓋差 ${fmt(j.short, j.short < 0.1 ? 2 : 1)}%` : '', j.over > 0 ? `溢膠超 ${fmt(j.over, j.over < 0.1 ? 2 : 1)} mm` : ''].filter(Boolean).join('・');
-  return `<span class="no-badge">${why}</span>`;
+  const note = j.unknown
+    ? UNKNOWN_SEAT_NOTE
+    : j.seated
+      ? ''
+      : `膠層停在 ${thicknessText(m.bondLineMm)} mm，沒有壓到墊片（間隙 ${thicknessText(m.gapMm)} mm）：${m.stalled === 'time' ? '保壓時間不夠' : '壓合力推不動，降伏應力撐住了'}。`;
+  return `<span class="no-badge" ${note ? `tabindex="0" data-tip="${esc(note)}"` : ''}>${esc(missedAll(j))}</span>`;
+}
+/**
+ * Re-render part of the page after a field in it changed, without taking the place away: it waits until the
+ * browser has moved the focus on and a click in progress has reached its button (replacing the button under the
+ * pointer would lose the click), then gives scroll position and focus back.
+ */
+let pointerIsDown = false;
+document.addEventListener('pointerdown', () => (pointerIsDown = true), true);
+for (const type of ['pointerup', 'pointercancel']) document.addEventListener(type, () => (pointerIsDown = false), true);
+const sameField = (el) => (el.id ? `#${CSS.escape(el.id)}` : `${el.tagName.toLowerCase()}${[...el.attributes].filter((a) => a.name.startsWith('data-') && a.name !== 'data-tip').map((a) => `[${a.name}="${CSS.escape(a.value)}"]`).join('')}`);
+function renderLater(root, render) {
+  const go = () => {
+    const active = root.contains(document.activeElement) ? document.activeElement : null;
+    const key = active && active !== root ? sameField(active) : null;
+    const scrollers = [];
+    for (let el = root; el; el = el.parentElement) if (el.scrollTop || el.scrollLeft) scrollers.push([el, el.scrollTop, el.scrollLeft]);
+    render();
+    for (const [el, top, left] of scrollers) Object.assign(el, { scrollTop: top, scrollLeft: left });
+    if (key && !active.isConnected) root.querySelector(key)?.focus({ preventScroll: true });
+  };
+  if (pointerIsDown) document.addEventListener('pointerup', () => setTimeout(go), { once: true });
+  else setTimeout(go);
 }
 function bindGoals(root, rerender) {
   root.querySelectorAll('[data-goal]').forEach(
     (el) =>
       (el.onchange = () => {
-        const v = Number(el.value);
-        if (!el.value.trim() || !el.checkValidity()) return toast('請輸入欄位範圍內的數值', 'error');
-        S.goals = { ...S.goals, [el.dataset.goal]: v };
+        const key = el.dataset.goal;
+        const text = el.value.trim();
+        const optional = key === 'rise' || key === 'pressTime';
+        if (!el.checkValidity() || (!text && !optional)) {
+          toast('請輸入欄位範圍內的數值；已改回原本的目標', 'error');
+          el.value = S.goals[key] ?? '';
+          return;
+        }
+        S.goals = { ...S.goals, [key]: text ? Number(text) : null };
         store.set('tim-goals', JSON.stringify(S.goals));
-        rerender();
+        renderLater(root, () => {
+          rerender();
+          // The results card and the tolerance check are judged against the same goals.
+          renderResults();
+        });
       }),
   );
 }
@@ -1733,20 +1809,44 @@ function settingsText(x) {
   return `${MATERIALS[c.material].name} · ${drive} · Ø${c.diameter} · ${c.mode === 'point' ? '' : `${fmt(c.speed, 1)} mm/s · a ${c.acceleration} · `}${path} · 針距 ${c.standoff} · 間隙 ${x.heat.gap} · ${x.heat.pressKgf} kgf`;
 }
 
+/** Write the list to the browser; returns whether it was kept. The count turns amber while it is not. */
 function persistScenarios() {
-  store.set('tim-scenarios', JSON.stringify(S.scenarios));
-  const n = S.scenarios.length;
-  $('#scenario-count').hidden = !n;
-  $('#scenario-count').textContent = String(n);
+  const all = [...S.scenarios, ...S.scenariosUnread];
+  S.scenariosSaved = store.set('tim-scenarios', JSON.stringify(all)) || !S.scenarios.length;
+  showScenarioCount();
+  return S.scenariosSaved;
 }
+function showScenarioCount() {
+  const n = S.scenarios.length;
+  const el = $('#scenario-count');
+  el.hidden = !n;
+  el.textContent = String(n);
+  el.classList.toggle('unsaved', !S.scenariosSaved);
+}
+const UNSAVED_TEXT = '瀏覽器不讓網頁存資料（儲存空間已滿或無痕視窗）';
+const newScenarioId = () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+/** Scenarios of earlier visits. One this version cannot read stays in the browser untouched. */
+function loadSavedScenarios() {
+  const list = readJson('tim-scenarios');
+  if (!Array.isArray(list)) return;
+  for (const raw of list) {
+    const id = typeof raw?.id === 'string' && /^[\w-]{1,40}$/.test(raw.id) ? raw.id : newScenarioId();
+    const { scenario } = readScenario(raw, registry, settingDefaults(), id);
+    if (scenario) S.scenarios.push(scenario);
+    else S.scenariosUnread.push(raw);
+  }
+}
+window.addEventListener('beforeunload', (e) => {
+  if (!S.scenariosSaved) e.preventDefault();
+});
 function addScenario(entry) {
   const used = new Set(S.scenarios.map((x) => x.name));
   let k = S.scenarios.length + 1;
   while (used.has(`情境 ${k}`)) k++;
-  const scenario = { id: `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, name: `情境 ${k}`, savedAt: new Date().toISOString(), ...entry };
+  const scenario = { id: newScenarioId(), name: `情境 ${k}`, savedAt: new Date().toISOString(), ...entry };
   S.scenarios.push(scenario);
-  persistScenarios();
-  toast(`已存成「${scenario.name}」，共 ${S.scenarios.length} 個情境`, 'ok');
+  if (persistScenarios()) toast(`已存成「${scenario.name}」，共 ${S.scenarios.length} 個情境`, 'ok');
+  else toast(`「${scenario.name}」沒有存進瀏覽器：${UNSAVED_TEXT}。它現在只在這個分頁，重新整理就會消失；請到「情境比較」匯出 JSON 備份`, 'error');
   if ($('#scenarios-dialog').open) renderScenarios();
 }
 async function saveScenario() {
@@ -1782,17 +1882,22 @@ function renderScenarios() {
     list.map((x) => ({ ...x.metrics, id: x.id })),
     S.goals,
   ).map((m) => list.find((x) => x.id === m.id));
-  const best = (key, dir) => (list.length ? Math.min(...list.map((x) => dir * x.metrics[key])) * dir : null);
+  const best = (key, dir) => (list.length ? Math.min(...list.map((x) => dir * (x.metrics[key] ?? Infinity * dir))) * dir : null);
   const b = { cover: best('coveredPercent', -1), out: best('squeezeOutMm', 1), dep: best('depositedMl', 1), rise: best('rise', 1) };
-  const mark = (v, ref) => (ref !== null && Math.abs(v - ref) < 1e-9 ? 'best' : '');
+  const mark = (v, ref) => (Number.isFinite(ref) && Math.abs(v - ref) < 1e-9 ? 'best' : '');
+  const unread = S.scenariosUnread.length;
+  const th = (label, sub = '') => `<th>${label}${sub ? `<br><small>${sub}</small>` : ''}</th>`;
   body.innerHTML = `${goalControls()}
+  ${S.scenariosSaved ? '' : `<p class="note warn-note" id="scen-unsaved">這份清單沒有存進瀏覽器：${UNSAVED_TEXT}。重新整理或關閉分頁就會消失，請先用下方「匯出 JSON」備份；刪除不需要的情境也可能騰出空間。</p>`}
+  ${unread ? `<p class="note warn-note">另有 ${unread} 個情境的資料不完整，無法列出；原始資料仍留在瀏覽器裡。</p>` : ''}
   ${
     list.length
-      ? `<div class="table-scroll"><table class="cmp scen"><thead><tr><th>#</th><th>情境</th><th>判定${tip('綠色數字為各欄最佳值；第一列加框代表依目標排序的最佳情境（達標者膠量越少越前，未達標者依差距排序）。夾氣與覆蓋來自未校準的模型，僅供相對比較。')}</th><th>膠量<br><small>mL（×需求）</small></th><th>覆蓋<br><small>%</small></th><th>溢出<br><small>mm</small></th><th>夾氣<br><small>處 / mm²</small></th><th>溫升<br><small>°C</small></th><th>動作<br><small>s</small></th><th></th></tr></thead><tbody>
+      ? `<div class="table-scroll"><table class="cmp scen"><thead><tr><th>#</th><th>情境</th><th>判定${tip(`依上方目標判定：${goalsText(S.goals)}。\n綠色數字為各欄最佳值；第一列加框代表依目標排序的最佳情境（達標者膠量越少越前，未達標者依差距排序）。夾氣與覆蓋來自未校準的模型，僅供相對比較。`)}</th>${th('膠量', 'mL（×需求）')}${th('覆蓋', '%')}${th('溢出', 'mm')}${th('膠層', 'mm')}${th('溫升', '°C')}${th('夾氣', '處 / mm²')}${th('壓合')}${th('動作', 's')}<th></th></tr></thead><tbody>
       ${order
         .map((x, i) => {
           const m = x.metrics;
-          return `<tr class="${i === 0 && judge(m, S.goals).pass ? 'top' : ''}"><td>${i + 1}</td><td class="scen-name"><input value="${esc(x.name)}" data-rename="${x.id}" aria-label="情境名稱"><small>${esc(settingsText(x))}</small><small class="muted">${esc(x.source || '')} · ${new Date(x.savedAt).toLocaleString()}</small></td><td>${verdict(m)}</td><td class="${mark(m.depositedMl, b.dep)}">${fmt(m.depositedMl, 3)} <small>(${fmt(m.volumeRatio, 2)}×)</small></td><td class="${mark(m.coveredPercent, b.cover)}">${fmt(m.coveredPercent, 1)}</td><td class="${mark(m.squeezeOutMm, b.out)}">${fmt(m.squeezeOutMm, 1)}</td><td class="${m.voidCount ? 'bad' : ''}">${m.voidCount} / ${fmt(m.voidAreaMm2, 1)}</td><td class="${mark(m.rise, b.rise)}">${fmt(m.rise, 2)}</td><td>${fmt(m.cycle, 2)}</td><td class="row-actions"><button class="chip-btn" data-load="${x.id}">載入</button><button class="chip-btn" data-remove="${x.id}">刪除</button></td></tr>`;
+          const j = judge(m, S.goals);
+          return `<tr class="${i === 0 && j.pass ? 'top' : ''}"><td>${i + 1}</td><td class="scen-name"><input value="${esc(x.name)}" data-rename="${esc(x.id)}" aria-label="情境名稱"><small>${esc(settingsText(x))}</small><small class="muted">${esc(x.source || '')} · ${esc(new Date(x.savedAt).toLocaleString())}</small></td><td>${verdict(m)}</td><td class="${mark(m.depositedMl, b.dep)}">${fmt(m.depositedMl, 3)} <small>(${fmt(m.volumeRatio, 2)}×)</small></td><td class="${mark(m.coveredPercent, b.cover)}">${fmt(m.coveredPercent, 1)}</td><td class="${mark(m.squeezeOutMm, b.out)}">${fmt(m.squeezeOutMm, 1)}</td><td class="${j.seated ? '' : 'warn'}">${thicknessText(m.bondLineMm)}</td><td class="${j.hot > 1e-9 ? 'warn' : mark(m.rise, b.rise)}">${fmt(m.rise, 2)}</td><td class="${m.voidCount ? 'bad' : ''}">${fmt(m.voidCount, 0)} / ${fmt(m.voidAreaMm2, 1)}</td><td class="${j.slow > 1e-9 ? 'warn' : ''}">${pressTimeText(m.pressTime)}</td><td>${fmt(m.cycle, 2)}</td><td class="row-actions"><button class="chip-btn" data-load="${esc(x.id)}">載入</button><button class="chip-btn" data-remove="${esc(x.id)}">刪除</button></td></tr>`;
         })
         .join('')}
       </tbody></table></div>
@@ -1816,20 +1921,23 @@ $('#scenarios-body').addEventListener('click', (e) => {
     persistScenarios();
     return renderScenarios();
   }
-  if (el.id === 'scen-clear' && confirm(`刪除全部 ${S.scenarios.length} 個情境？`)) {
+  if (el.id === 'scen-clear' && confirm(`刪除全部 ${S.scenarios.length} 個情境${S.scenariosUnread.length ? `（連同 ${S.scenariosUnread.length} 個無法列出的）` : ''}？`)) {
     S.scenarios = [];
+    S.scenariosUnread = [];
     persistScenarios();
     return renderScenarios();
   }
   if (el.id === 'scen-export') return download(JSON.stringify({ application: 'TIM Dispensing Lab', version: VERSION, goals: S.goals, scenarios: S.scenarios }, null, 2), 'TIM_情境.json', 'application/json');
   if (el.id === 'scen-csv') {
-    const cols = ['排名', '情境', '判定', '膠量 mL', '需求倍數', '覆蓋 %', '溢出 mm', '夾氣 處', '夾氣 mm²', '溫升 °C', '動作 s', '設定', '來源'];
+    const cols = ['排名', '情境', '判定', '未達標項目', '膠量 mL', '需求倍數', '覆蓋 %', '溢出 mm', '膠層 mm', '目標間隙 mm', '溫升 °C', '夾氣 處', '夾氣 mm²', '壓合時間 s', '動作 s', '設定', '來源', '判定用的目標'];
     const order = rank(S.scenarios.map((x) => ({ ...x.metrics, id: x.id })), S.goals).map((m) => S.scenarios.find((x) => x.id === m.id));
-    const quote = (v) => `"${String(v).replaceAll('"', '""')}"`;
+    // A name that starts like a formula must stay text in a spreadsheet.
+    const quote = (v) => `"${(typeof v === 'string' && /^[=+\-@\t]/.test(v) && !Number.isFinite(Number(v)) ? `'${v}` : String(v)).replaceAll('"', '""')}"`;
+    const cell = (v, d) => (Number.isFinite(v) ? v.toFixed(d) : '');
     const rows = order.map((x, i) => {
       const m = x.metrics;
       const j = judge(m, S.goals);
-      return [i + 1, x.name, j.pass ? '達標' : '未達標', m.depositedMl.toFixed(4), m.volumeRatio.toFixed(3), m.coveredPercent.toFixed(2), m.squeezeOutMm.toFixed(2), m.voidCount, m.voidAreaMm2.toFixed(2), m.rise.toFixed(3), m.cycle.toFixed(3), settingsText(x), x.source || ''];
+      return [i + 1, x.name, j.pass ? '達標' : '未達標', j.pass ? '' : missedAll(j), cell(m.depositedMl, 4), cell(m.volumeRatio, 3), cell(m.coveredPercent, 2), cell(m.squeezeOutMm, 2), cell(m.bondLineMm, 4), cell(m.gapMm, 4), cell(m.rise, 3), m.voidCount, cell(m.voidAreaMm2, 2), cell(m.pressTime, 1), cell(m.cycle, 3), settingsText(x), x.source || '', goalsText(S.goals)];
     });
     return download(`﻿${[cols, ...rows].map((r) => r.map(quote).join(',')).join('\n')}`, 'TIM_情境比較.csv', 'text/csv');
   }
@@ -1839,16 +1947,24 @@ $('#scenarios-body').addEventListener('change', async (e) => {
   if (el.dataset.rename) {
     const x = S.scenarios.find((y) => y.id === el.dataset.rename);
     if (x) x.name = el.value.trim() || x.name;
-    return persistScenarios();
+    if (!persistScenarios()) toast(`名稱沒有存進瀏覽器：${UNSAVED_TEXT}`, 'error');
+    return;
   }
   if (el.id === 'scen-import' && el.files?.[0]) {
     try {
       const data = JSON.parse(await el.files[0].text());
-      const items = (Array.isArray(data) ? data : data.scenarios || []).filter((x) => x && x.config && x.heat && x.pattern && x.metrics && Number.isFinite(x.metrics.coveredPercent));
-      if (!items.length) throw new Error('檔案中沒有可用的情境');
-      for (const x of items) S.scenarios.push({ ...x, id: `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}` });
-      persistScenarios();
-      toast(`已匯入 ${items.length} 個情境`, 'ok');
+      const items = Array.isArray(data) ? data : Array.isArray(data?.scenarios) ? data.scenarios : [];
+      if (!items.length) throw new Error('檔案中沒有情境（需要「情境比較」匯出的 JSON）');
+      const read = items.map((x) => ({ name: typeof x?.name === 'string' ? x.name.slice(0, 40) : '未命名', ...readScenario(x, registry, settingDefaults(), newScenarioId()) }));
+      const good = read.filter((x) => x.scenario);
+      const bad = read.filter((x) => !x.scenario);
+      const why = bad.length ? `「${bad[0].name}」：${bad[0].problems.slice(0, 2).join('；')}` : '';
+      if (!good.length) throw new Error(`檔案中沒有可用的情境（${why}）`);
+      S.scenarios.push(...good.map((x) => x.scenario));
+      const kept = persistScenarios();
+      const skipped = bad.length ? `；略過 ${bad.length} 個內容不對的（${why}）` : '';
+      if (kept) toast(`已匯入 ${good.length} 個情境${skipped}`, bad.length ? '' : 'ok');
+      else toast(`匯入的 ${good.length} 個情境沒有存進瀏覽器：${UNSAVED_TEXT}。重新整理就會消失，原本的檔案請留著${skipped}`, 'error');
     } catch (err) {
       toast(`匯入失敗：${err.message}`, 'error');
     }
@@ -2121,17 +2237,29 @@ function varsTable(running, level) {
   };
 }
 
+/** The last search judged by the goals, tolerance and cycle limit as they are now (optimize.js: rejudge). */
+const optResult = () => (S.optimize?.result ? rejudge(S.optimize.result, { goals: S.goals, tolerance: S.optOptions.tolerance, cycleLimit: S.optOptions.cycleLimit }) : null);
+// What to do about a goal that cannot be met together with the others.
+const GOAL_ADVICE = { coverage: '降低覆蓋目標', rise: '放寬溫升上限或縮小組裝間隙', overflow: '放寬溢膠上限', seat: '加長保壓時間或加大壓合力（壓合頁）', pressTime: '放寬壓合時間上限或加大壓合力' };
+const LONG_PRESS = 120; // s: above this the page says how long the press takes when no limit is set
 function renderOptimize() {
   if (!S.optimize?.running) requestCalibration();
   const o = S.optimize || {};
   const opt = S.optOptions;
-  const r = o.result;
+  const r = optResult();
   const running = Boolean(o.running);
   const body = $('#optimize-body');
   const rows = r ? r.candidates.slice(0, 12) : [];
   const best = rows[0];
   const anyPass = rows.some((x) => x.pass);
   const tolPct = Math.round(opt.tolerance * 100);
+  // The tolerance band the results were run across, and the goals their dose windows belong to.
+  const bandPct = r ? Math.round(r.searched.tolerance * 100) : tolPct;
+  const sg = r?.searched.goals;
+  const names = (keys, fallback, g = sg) => (keys?.length ? keys : [fallback]).map((k) => GOAL_TEXT[k](g)).join('、');
+  const lowSide = (x) => names(x.lowBy, 'coverage');
+  const highSide = (x) => names(x.highBy, 'overflow');
+  const advice = (keys) => [...new Set(keys)].map((k) => GOAL_ADVICE[k]).join('，或');
   const level = levelOf(opt.level);
   const plan = planSearch(searchConfig(), S.heat, optSearchOptions(level.level));
   const vt = varsTable(running, level);
@@ -2168,22 +2296,36 @@ function renderOptimize() {
   const geoText = (x) => `${typeText(x)}${geoParts(x).length ? `、${geoParts(x).join('、').replace(/間距 ([\d.]+)/, '間距 $1 mm').replace(/內縮 ([\d.]+)/, '內縮 $1 mm')}` : ''}、`;
   const shift = (p) => (Math.abs(p.shift) < 1e-9 ? '標稱膠量' : `膠量 ${p.shift > 0 ? '+' : '−'}${fmt(Math.abs(p.shift) * 100, 0)}%`);
   const laidNote = (p) => (p.capped ? `（目標 ${fmt(p.factor, 2)}×，設備只鋪出 ${fmt(p.laid, 2)}×）` : p.fallback ? '（壓力到極限，改速度達成）' : '');
-  const bandTip = (x, key, unit, digits) =>
-    x.bandPoints?.length ? `容差內各膠量的${key === 'coveredPercent' ? '覆蓋' : '溢膠'}（判定看最差的一點）：\n${x.bandPoints.map((p) => `${shift(p)}${laidNote(p)}：${fmt(p[key], digits)} ${unit}`).join('\n')}` : '';
-  const metricCell = (x, key, unit, digits, bad) => {
-    const worst = x.worst?.[key];
-    const tipText = bandTip(x, key, unit, digits);
-    return `<span ${tipText ? `data-tip="${esc(tipText)}" tabindex="0"` : ''}>${fmt(x[key], digits)}${worst !== undefined ? `<small class="${bad(worst) ? 'warn' : ''}">最差 ${fmt(worst, digits)}</small>` : ''}</span>`;
+  // One column of results: the value at the nominal dose over the worst one within the tolerance.
+  const COLUMN = {
+    coveredPercent: { name: '覆蓋', show: (v) => fmt(v, 1), unit: '%', bad: (x) => judge(x, S.goals).short > 1e-9 },
+    squeezeOutMm: { name: '溢膠', show: (v) => fmt(v, 1), unit: 'mm', bad: (x) => judge(x, S.goals).over > 1e-9 },
+    bondLineMm: { name: '膠層厚度', show: thicknessText, unit: 'mm', bad: (x) => !judge(x, S.goals).seated },
+    rise: { name: '溫升', show: (v) => fmt(v, 2), unit: '°C', bad: (x) => judge(x, S.goals).hot > 1e-9 },
+    pressTime: { name: '壓合時間', show: pressTimeText, unit: '', bad: (x) => judge(x, S.goals).slow > 1e-9 },
+  };
+  const stopNote = (p) => (p.stalled === 'time' ? '（保壓時間到，沒壓到墊片）' : p.stalled === 'yield' ? '（壓合力推不動，沒壓到墊片）' : '');
+  const metricCell = (x, key) => {
+    const c = COLUMN[key];
+    const off = key === 'bondLineMm' || key === 'pressTime' ? stopNote : () => '';
+    const text = x.bandPoints?.length ? `容差內各膠量的${c.name}（判定看最差的一點）：\n${x.bandPoints.map((p) => `${shift(p)}${laidNote(p)}：${c.show(p[key])}${c.unit ? ` ${c.unit}` : ''}${off(p)}`).join('\n')}` : off(x);
+    // The bond line needs its second line only where it differs: on the spacer every dose ends at the gap.
+    const worst = x.worst && !(key === 'bondLineMm' && x.worst.stalled === null) ? x.worst : null;
+    return `<span class="${!x.worst && c.bad(x) ? 'warn' : ''}" ${text ? `data-tip="${esc(text)}" tabindex="0"` : ''}>${c.show(x[key])}${worst ? `<small class="${c.bad(worst) ? 'warn' : ''}">最差 ${c.show(worst[key])}</small>` : ''}</span>`;
   };
   // Where a checked result misses: the worst dose of the tolerance band, by goal.
   const missText = (x) => {
     if (!x.bandPoints?.length) return '';
     const g = S.goals;
-    const cov = x.bandPoints.reduce((a, b) => (b.coveredPercent < a.coveredPercent ? b : a));
-    const ovf = x.bandPoints.reduce((a, b) => (b.squeezeOutMm > a.squeezeOutMm ? b : a));
+    const j = judge(x.worst, g);
+    const at = (key, dir) => x.bandPoints.reduce((a, b) => (dir * b[key] > dir * a[key] ? b : a));
+    const off = x.bandPoints.find((p) => p.stalled !== null);
     return [
-      cov.coveredPercent < g.coverage ? `${shift(cov)}時覆蓋只有 ${fmt(cov.coveredPercent, 1)}%（目標 ${g.coverage}%）` : '',
-      ovf.squeezeOutMm > g.overflow ? `${shift(ovf)}時溢膠 ${fmt(ovf.squeezeOutMm, 1)} mm（上限 ${g.overflow} mm）` : '',
+      j.short > 1e-9 ? `${shift(at('coveredPercent', -1))}時覆蓋只有 ${fmt(x.worst.coveredPercent, 1)}%（目標 ${g.coverage}%）` : '',
+      j.over > 1e-9 ? `${shift(at('squeezeOutMm', 1))}時溢膠 ${fmt(x.worst.squeezeOutMm, 1)} mm（上限 ${g.overflow} mm）` : '',
+      off ? `${shift(at('bondLineMm', 1))}時膠層停在 ${thicknessText(x.worst.bondLineMm)} mm，沒壓到墊片（間隙 ${thicknessText(x.worst.gapMm)} mm；${off.stalled === 'time' ? '保壓時間不夠' : '壓合力推不動'}）` : '',
+      j.hot > 1e-9 ? `${shift(at('rise', 1))}時溫升 ${fmt(x.worst.rise, 2)} °C（上限 ${g.rise} °C）` : '',
+      j.slow > 1e-9 ? `${shift(at('pressTime', 1))}時要壓 ${pressTimeText(x.worst.pressTime)}（上限 ${pressTimeText(g.pressTime)}）` : '',
     ]
       .filter(Boolean)
       .join('；');
@@ -2201,14 +2343,13 @@ function renderOptimize() {
         : others
           ? '；其他達標組合也一樣貼近上限'
           : ''
-    }。請以透明板在膠量 +${tolPct}% 確認溢膠。`;
+    }。請以透明板在膠量 +${bandPct}% 確認溢膠。`;
   };
   const rowVerdict = (x) => {
-    const passed = `在 ${fmt(r.verifyCell, 2)} mm 網格、膠量 ±${tolPct}% 內 ${r.band} 個點都達到覆蓋 ≥ ${S.goals.coverage}%、溢膠 ≤ ${S.goals.overflow} mm`;
+    const passed = `在 ${fmt(r.verifyCell, 2)} mm 網格、膠量 ±${bandPct}% 內 ${r.band} 個點都達到${goalsText(S.goals)}`;
     const room = x.passMargin ? `最差溢膠 ${fmt(x.worst.squeezeOutMm, 2)} mm，離上限${x.marginal ? '只差' : '還有'} ${fmt(x.passMargin.overflow, 2)} mm` : '';
     // Badge text and style come from the list the glossary under the table explains (v3.1.1).
     const verdict = (id, note, text = VERDICTS[id].label) => badge(VERDICTS[id].cls, text, note);
-    const missed = (j) => missLabel(j.short > 0 ? fmt(j.short, j.short < 0.1 ? 2 : 1) : '', j.over > 0 ? fmt(j.over, j.over < 0.1 ? 2 : 1) : '');
     if (x.pass && x.marginal) return verdict('marginal', `${passed}，但${room}，小於一個網格（${fmt(r.verifyCell, 2)} mm）的計算誤差，實際可能超過。同一段膠量內排在穩健的結果後面。`);
     if (x.pass) return verdict('pass', `${passed}。${room ? `${room}（大於一個網格的計算誤差）。` : ''}`);
     // v3.1: a needle that touches glue rules the result out, whatever its coverage.
@@ -2229,14 +2370,23 @@ function renderOptimize() {
       return verdict('equipment', `${capWhy(x)}都已到極限，${x.capFactor ? `最多只鋪得出約 ${fmt(x.capFactor, 2)}× 需求，` : ''}達不到需要的膠量。針嘴改「自動」或換粗一點、放寬速度範圍，或先用實測出膠量校正（設備頁）。`);
     if (!x.cycleOk) return verdict('cycle', `週期 ${fmt(x.cycle, 1)} s 超過週期上限。`);
     if (x.coarsePass) return verdict('pending', `粗網格（${fmt(r.searchCell, 2)} mm）的膠量窗口夠寬，但還沒以細網格在容差內複核；精細度提高或往下複核時才會確認。`);
+    if (x.recheck) return verdict('recheck', `搜尋時的條件是${goalsText(sg)}、膠量 ±${bandPct}%；標稱膠量符合現在的條件，但${x.verified ? `現在的容差 ±${tolPct}% 和複核過的範圍不同` : '膠量窗口是照原本的條件找的'}，膠量漂移時合不合格還不知道。`);
+    // The bond line comes first: off the spacer, coverage and overflow belong to a joint that is not the one wanted.
+    const j = judge(x.worst || x, S.goals);
     if (x.verified) {
-      const j = judge(x.worst, S.goals);
-      const text = missed(j);
-      return verdict(text ? 'short' : 'partial', `以容差內最差的一點判定：${missText(x) || '有膠量點設備達不到'}。標稱膠量本身可能達標，但量產漂移 ±${tolPct}% 時會不夠。`, text || undefined);
+      const note = `以容差內最差的一點判定：${missText(x) || '有膠量點設備達不到'}。標稱膠量本身可能達標，但量產漂移 ±${bandPct}% 時會不夠。`;
+      if (!j.seated) return verdict('seat', note);
+      const text = missedAmount(j);
+      if (text) return verdict('short', note, text);
+      if (j.hot > 1e-9) return verdict('hot', note, hotLabel(fmt(j.hot, 2)));
+      if (j.slow > 1e-9) return verdict('slow', note, slowLabel(pressTimeText(j.slow)));
+      return verdict('partial', note);
     }
-    const j = judge(x, S.goals);
     if (j.pass) return x.screenedOnly ? verdict('unfinished', '只在篩選膠量算過，還沒找膠量窗口與複核。') : verdict('narrow', `標稱膠量達標，但可行窗口比 ±${tolPct}% 窄，膠量漂移時可能超出目標。`);
-    return verdict('short', `標稱膠量就未達標：覆蓋 ${fmt(x.coveredPercent, 1)}%（目標 ${S.goals.coverage}%）、溢膠 ${fmt(x.squeezeOutMm, 1)} mm（上限 ${S.goals.overflow} mm）。`, missed(j));
+    const note = `標稱膠量就未達標：覆蓋 ${fmt(x.coveredPercent, 1)}%、溢膠 ${fmt(x.squeezeOutMm, 1)} mm、膠層 ${thicknessText(x.bondLineMm)} mm${stopNote(x)}、溫升 ${fmt(x.rise, 2)} °C、壓合 ${pressTimeText(x.pressTime)}（目標：${goalsText(S.goals)}）。`;
+    if (!j.seated) return verdict('seat', note);
+    const text = missedAmount(j);
+    return text ? verdict('short', note, text) : j.hot > 1e-9 ? verdict('hot', note, hotLabel(fmt(j.hot, 2))) : verdict('slow', note, slowLabel(pressTimeText(j.slow)));
   };
   const knobCell = (x) => {
     const k = knobOfRow(x);
@@ -2247,15 +2397,17 @@ function renderOptimize() {
   };
   const windowCell = (x) => {
     if (x.screenedOnly) return '<small class="muted">只篩選</small>';
-    const g = S.goals;
+    // The window belongs to the goals of the search; after a change it is shown as such.
+    const old = r.changed?.goals ? '這是搜尋時舊目標的窗口，要看新目標的窗口請重新搜尋。' : '';
+    const mark = old ? '<small class="warn">舊目標</small>' : '';
     if (x.fCov === null && x.capFactor != null)
-      return badge('warn', `設備上限 ${fmt(x.capFactor, 2)}×`, `${capWhy(x)}時最多只鋪得出約 ${fmt(x.capFactor, 2)}× 需求，還沒到覆蓋 ${g.coverage}% 需要的膠量；不是圖樣做不到。針嘴改「自動」或換粗一點、放寬速度範圍。`);
-    if (x.fCov === null) return badge('warn', '達不到覆蓋', `膠量範圍內最多到 ${fmt(r.dose[1], 2)}× 都達不到覆蓋 ${g.coverage}%。`);
-    if (x.fOvf === null) return badge('warn', '下限即溢膠', `膠量範圍下限 ${fmt(r.dose[0], 2)}× 的溢膠就已超過 ${g.overflow} mm。`);
-    if (x.fCov > x.fOvf) return badge('warn', '無窗口', `兩個目標衝突：覆蓋 ${g.coverage}% 需要 ≥ ${fmt(x.fCov, 2)}× 膠量，但溢膠 ≤ ${g.overflow} mm 只允許 ≤ ${fmt(x.fOvf, 2)}×。`);
+      return badge('warn', `設備上限 ${fmt(x.capFactor, 2)}×`, `${capWhy(x)}時最多只鋪得出約 ${fmt(x.capFactor, 2)}× 需求，還沒到${lowSide(x)}需要的膠量；不是圖樣做不到。針嘴改「自動」或換粗一點、放寬速度範圍。${old}`) + mark;
+    if (x.fCov === null) return badge('warn', x.lowBy?.includes('coverage') === false ? '達不到溫升' : '達不到覆蓋', `膠量範圍內最多到 ${fmt(r.dose[1], 2)}× 都達不到${lowSide(x)}。${old}`) + mark;
+    if (x.fOvf === null) return badge('warn', !x.highBy?.length || x.highBy.includes('overflow') ? '下限即溢膠' : x.highBy.includes('seat') ? '下限即壓不到位' : '下限即壓太久', `膠量範圍下限 ${fmt(r.dose[0], 2)}× 就已經達不到${highSide(x)}。${old}`) + mark;
+    if (x.fCov > x.fOvf) return badge('warn', '無窗口', `目標衝突：${lowSide(x)} 需要 ≥ ${fmt(x.fCov, 2)}× 膠量，但${highSide(x)} 只允許 ≤ ${fmt(x.fOvf, 2)}×。${old}`) + mark;
     const supported = x.supportedTol != null ? `這個窗口最多可承受約 ±${fmt(x.supportedTol * 100, 0)}% 的膠量漂移（標稱放在窗口正中時）。` : '';
     const capped = x.capFactor != null ? `右界受設備上限（約 ${fmt(x.capFactor, 2)}×）限制。` : '';
-    return `<span tabindex="0" data-tip="${esc(`覆蓋 ${g.coverage}% 至少要 ${fmt(x.fCov, 2)}×，溢膠 ≤ ${g.overflow} mm 最多 ${fmt(x.fOvf, 2)}×。${supported}${capped}`)}">${fmt(x.fCov, 2)}–${fmt(x.fOvf, 2)}×${x.margin !== null ? `<small class="${x.margin < opt.tolerance - 1e-9 ? 'warn' : ''}">餘裕 ±${fmt(x.margin * 100, 0)}%</small>` : ''}</span>`;
+    return `<span tabindex="0" data-tip="${esc(`${lowSide(x)} 至少要 ${fmt(x.fCov, 2)}×，${highSide(x)} 最多 ${fmt(x.fOvf, 2)}×。${supported}${capped}${old}`)}">${fmt(x.fCov, 2)}–${fmt(x.fOvf, 2)}×${mark || (x.margin !== null ? `<small class="${x.margin < opt.tolerance - 1e-9 ? 'warn' : ''}">餘裕 ±${fmt(x.margin * 100, 0)}%</small>` : '')}</span>`;
   };
   const beadCellX = (x) => {
     const b = x.bead;
@@ -2323,39 +2475,54 @@ function renderOptimize() {
   ${o.error ? `<p class="note warn-note">${esc(o.error)}</p>` : ''}
   ${o.stopped ? `<p class="note warn-note">已停止搜尋（${clockText(o.elapsed)}，完成 ${r.evaluations} 次試算）：以下是部分結果，「待複核」「未完成」的列不能當最終建議。</p>` : ''}
   ${
+    r?.changed
+      ? `<p class="note warn-note" id="opt-changed">搜尋之後改過${[r.changed.goals ? '目標' : '', r.changed.tolerance ? '膠量容差' : '', r.changed.cycleLimit ? '週期上限' : ''].filter(Boolean).join('、')}（搜尋時：${esc(goalsText(sg))}、膠量 ±${bandPct}%${r.searched.cycleLimit > 0 ? `、週期 ≤ ${r.searched.cycleLimit} s` : ''}）。判定與排序已改用現在的條件；各列的膠量和可行窗口仍是照原本條件找的，要找最適合現在條件的膠量請按「重新搜尋」。</p>`
+      : ''
+  }
+  ${
     r
       ? `${
           best
-            ? `<div class="opt-best ${best.pass ? 'pass' : 'fail'}"><b>${best.pass ? '建議設定' : best.coarsePass ? '粗網格達標、尚未複核' : best.screenedOnly ? '目前領先（只完成篩選）' : '最接近的取捨'}</b><span>${geoText(best)}${doseText(best)} → 標稱 ${fmt(best.depositedMl, 3)} mL（${fmt(best.depositedMl * o.config.density, 3)} g，${fmt(best.volumeRatio, 2)}×）</span><span>${
-                best.worst ? `膠量 ±${tolPct}% 內：覆蓋 ≥ ${fmt(best.worst.coveredPercent, 1)}%、溢膠 ≤ ${fmt(best.worst.squeezeOutMm, 1)} mm` : `標稱：覆蓋 ${fmt(best.coveredPercent, 1)}%、溢膠 ${fmt(best.squeezeOutMm, 1)} mm`
+            ? `<div class="opt-best ${best.pass ? 'pass' : 'fail'}"><b>${best.pass ? (r.changed ? '符合現在條件的結果' : '建議設定') : best.recheck ? '需要重新搜尋' : best.coarsePass ? '粗網格達標、尚未複核' : best.screenedOnly ? '目前領先（只完成篩選）' : '最接近的取捨'}</b><span>${geoText(best)}${doseText(best)} → 標稱 ${fmt(best.depositedMl, 3)} mL（${fmt(best.depositedMl * o.config.density, 3)} g，${fmt(best.volumeRatio, 2)}×）</span><span>${
+                best.worst
+                  ? `膠量 ±${bandPct}% 內：覆蓋 ≥ ${fmt(best.worst.coveredPercent, 1)}%、溢膠 ≤ ${fmt(best.worst.squeezeOutMm, 1)} mm、膠層 ${thicknessText(best.worst.bondLineMm)} mm${best.worst.stalled === null ? '（壓到墊片）' : '（沒壓到墊片）'}、溫升 ≤ ${fmt(best.worst.rise, 2)} °C、壓合 ≤ ${pressTimeText(best.worst.pressTime)}`
+                  : `標稱：覆蓋 ${fmt(best.coveredPercent, 1)}%、溢膠 ${fmt(best.squeezeOutMm, 1)} mm、膠層 ${thicknessText(best.bondLineMm)} mm${best.stalled === null ? '（壓到墊片）' : '（沒壓到墊片）'}、溫升 ${fmt(best.rise, 2)} °C、壓合 ${pressTimeText(best.pressTime)}`
               }；週期 ${fmt(best.cycle, 1)} s${best.standoffRaised > 0 ? `；針嘴離面由 ${fmt(best.settings.standoff - best.standoffRaised, 1)} 調高到 ${fmt(best.settings.standoff, 1)} mm（不碰膠）` : ''}${best.bead.speedRatio !== null || best.bead.drags ? `；${best.mode === 'point' ? '膠點' : '膠條'} ${beadCellX(best)}` : ''}</span>${
                 best.fCovAtMin ? `<span class="warn">覆蓋在膠量範圍下限 ${fmt(r.dose[0], 2)}× 就已達標，真正的最少膠量可能更低：可把膠量範圍下限調低再搜尋。</span>` : ''
               }${best.pass && best.marginal ? `<span class="warn">${marginalNote(best)}</span>` : ''}${
+                best.pass && !limited(S.goals.pressTime) && best.worst.pressTime > LONG_PRESS ? `<span class="warn">壓到墊片要 ${pressTimeText(best.worst.pressTime)}（間隙 ${thicknessText(best.gapMm)} mm、壓合 ${fmt(o.heat.pressKgf, 1)} kgf）：產線等不了這麼久的話，請填「壓合時間上限」再搜尋。</span>` : ''
+              }${
                 !(best.depositedMl > 1e-9)
                   ? `<span class="warn">這組設定不會有膠沉積到工件${best.mode !== 'point' && o.config.shutoffDistance > 0 ? `（提前關膠 ${o.config.shutoffDistance} mm 是否 ≥ 路徑長？）` : ''}；請先檢查路徑與收尾設定。</span>`
                   : best.pass || best.coarsePass || best.screenedOnly
                     ? ''
-                    : best.capFactor != null && (!best.reached || best.fCov === null || best.bandPoints?.some((p) => p.capped))
-                      ? `<span class="warn">設備出膠不足：${capWhy(best)}時最多只鋪得出約 ${fmt(best.capFactor, 2)}× 需求，到不了需要的膠量（不是圖樣做不到）。請把「針嘴」改成「自動」或換粗一點、放寬移動速度範圍；也可先在設備頁用實測出膠量校正。</span>`
-                    : best.verified && missText(best)
-                      ? `<span class="warn">${missText(best)}：量產漂移 ±${tolPct}% 時會不達標${best.supportedTol != null ? `；這組的可行窗口 ${fmt(best.fCov, 2)}–${fmt(best.fOvf, 2)}× 最多約可承受 ±${fmt(best.supportedTol * 100, 0)}%` : ''}。可把容差改成設備實際的漂移、放寬目標，或提高精細度找其他組合。</span>`
-                      : best.fCov !== null && best.fOvf !== null && best.fCov > best.fOvf
-                        ? `<span class="warn">兩個目標互相衝突：覆蓋 ${S.goals.coverage}% 需要 ≥ ${fmt(best.fCov, 2)}× 膠量，但溢膠 ≤ ${S.goals.overflow} mm 只允許 ≤ ${fmt(best.fOvf, 2)}×。請放寬溢膠上限或降低覆蓋目標，或搜尋其他圖樣。</span>`
-                        : best.fCov === null
-                          ? `<span class="warn">在膠量範圍與設備限制內都達不到覆蓋 ${S.goals.coverage}%：請提高膠量上限、降低覆蓋目標，或搜尋其他圖樣（單點、中心線難以鋪滿大熱源）。</span>`
-                          : best.fOvf === null
-                            ? `<span class="warn">膠量範圍下限（${fmt(r.dose[0], 2)}×）的溢膠就已超過 ${S.goals.overflow} mm：${best.mode === 'pattern' ? '請加大邊界內縮、放寬溢膠上限或降低膠量下限' : best.mode === 'line' ? '直線可能比熱源長，請縮短直線、放寬溢膠上限或降低膠量下限' : '請確認點位、放寬溢膠上限或降低膠量下限'}。</span>`
-                            : `<span class="warn">可行窗口比 ±${tolPct}% 窄${best.supportedTol != null ? `（${fmt(best.fCov, 2)}–${fmt(best.fOvf, 2)}×，最多約可承受 ±${fmt(best.supportedTol * 100, 0)}%）` : ''}，或受設備、週期限制，量產漂移時可能超出目標。</span>`
+                    : best.recheck
+                      ? `<span class="warn">標稱膠量符合現在的條件，但膠量漂移時合不合格沒有照現在的條件算過：請按「重新搜尋」。</span>`
+                      : best.capFactor != null && (!best.reached || best.fCov === null || best.bandPoints?.some((p) => p.capped))
+                        ? `<span class="warn">設備出膠不足：${capWhy(best)}時最多只鋪得出約 ${fmt(best.capFactor, 2)}× 需求，到不了需要的膠量（不是圖樣做不到）。請把「針嘴」改成「自動」或換粗一點、放寬移動速度範圍；也可先在設備頁用實測出膠量校正。</span>`
+                        : best.verified && missText(best)
+                          ? `<span class="warn">${missText(best)}：量產漂移 ±${bandPct}% 時會不達標${best.supportedTol != null && !r.changed?.goals ? `；這組的可行窗口 ${fmt(best.fCov, 2)}–${fmt(best.fOvf, 2)}× 最多約可承受 ±${fmt(best.supportedTol * 100, 0)}%` : ''}。${r.changed ? '這是照原本條件找的膠量，請按「重新搜尋」找符合現在條件的膠量。' : `可把容差改成設備實際的漂移，或${advice([...missedLow(best.worst, S.goals), ...missedHigh(best.worst, S.goals)])}，或提高精細度找其他組合。`}</span>`
+                          : r.changed?.goals
+                            ? `<span class="warn">這組照原本條件找的膠量不符合現在的目標（${esc(missedAll(judge(best, S.goals))) || '容差內不穩'}）：請按「重新搜尋」。</span>`
+                            : best.fCov !== null && best.fOvf !== null && best.fCov > best.fOvf
+                              ? `<span class="warn">目標互相衝突：${lowSide(best)} 需要 ≥ ${fmt(best.fCov, 2)}× 膠量，但${highSide(best)} 只允許 ≤ ${fmt(best.fOvf, 2)}×。請${advice([...(best.highBy?.length ? best.highBy : ['overflow']), ...(best.lowBy?.length ? best.lowBy : ['coverage'])])}，或搜尋其他圖樣。</span>`
+                              : best.fCov === null
+                                ? `<span class="warn">在膠量範圍與設備限制內都達不到${lowSide(best)}：請提高膠量上限，或${advice(best.lowBy?.length ? best.lowBy : ['coverage'])}，或搜尋其他圖樣（單點、中心線難以鋪滿大熱源）。</span>`
+                                : best.fOvf === null
+                                  ? best.highBy?.length && !best.highBy.includes('overflow')
+                                    ? `<span class="warn">膠量範圍下限（${fmt(r.dose[0], 2)}×）就已經達不到${highSide(best)}：請${advice(best.highBy)}，或降低膠量下限。</span>`
+                                    : `<span class="warn">膠量範圍下限（${fmt(r.dose[0], 2)}×）的溢膠就已超過 ${sg.overflow} mm：${best.mode === 'pattern' ? '請加大邊界內縮、放寬溢膠上限或降低膠量下限' : best.mode === 'line' ? '直線可能比熱源長，請縮短直線、放寬溢膠上限或降低膠量下限' : '請確認點位、放寬溢膠上限或降低膠量下限'}。</span>`
+                                  : `<span class="warn">可行窗口比 ±${tolPct}% 窄${best.supportedTol != null ? `（${fmt(best.fCov, 2)}–${fmt(best.fOvf, 2)}×，最多約可承受 ±${fmt(best.supportedTol * 100, 0)}%）` : ''}，或受設備、週期限制，量產漂移時可能超出目標。</span>`
               }</div>`
             : ''
         }
-      <p class="opt-meta">${esc(o.describe)}　需求 ${fmt(r.required, 3)} mL　${esc(levelOf(r.level ?? 2).name)}：${r.plan?.geometries ?? '—'} 組幾何、試算 ${r.evaluations} 次${o.elapsed ? `、耗時 ${clockText(o.elapsed)}` : ''}${tip(`篩選與找窗口用 ${fmt(r.searchCell, 2)} mm 網格；前幾名與每種圖樣最好的一組以 ${fmt(r.verifyCell, 2)} mm 網格在膠量 ±${tolPct}% 內 ${r.band} 個點複核。${r.nozzle === 'auto' || r.space?.varies.speed ? `每組幾何的${[r.nozzle === 'auto' ? '針嘴' : '', r.space?.varies.speed ? '移動速度' : ''].filter(Boolean).join('與')}是先算好再壓合的：在壓力（轉速）範圍內鋪得出 ${fmt(r.sizing?.lowFactor, 2)}–${fmt(r.sizing?.needFactor, 2)}× 需求、膠條最接近針嘴、週期不超過 ${fmt(r.cycleRef, 0)} s 參考。` : ''}`)}${r.sizing?.tooSlow ? `<small class="warn">${r.sizing.tooSlow} 組在速度範圍內走完路徑都超過 180 s，已略過</small>` : ''}${r.sizing?.limited ? `<small class="warn">${r.sizing.limited} 組在設備範圍內出不了需要的膠量</small>` : ''}</p>
-      ${anyPass || o.stopped ? '' : '<p class="note warn-note">沒有設定在膠量容差內同時達到兩個目標；下表依差距排序。</p>'}
-      <div class="opt-table"><table class="cmp opt"><thead><tr><th>#</th>${head('判定', '綠色「達標」＝在細網格、膠量 ±容差內每個點都達到覆蓋目標與溢膠上限。綠框「邊緣達標」＝也達標，但最差溢膠離上限不到一個網格（計算誤差內），同一段膠量內排在穩健的後面。覆蓋那一側不分邊緣：標稱膠量就是選在膠量少一個容差時剛好達到覆蓋目標，每組的最差覆蓋都貼在目標上。待複核＝粗網格窗口夠寬、尚未複核；未完成＝只篩選；窗口不足＝標稱達標但窗口比容差窄。滑到每格可看細節；每一種判定的白話說明在視窗最下方的「判定名詞解釋」。')}${head('路徑', '圖樣與幾何：間距、邊界內縮（mm）；針嘴與設定速度（自動選時每組不同）。')}${head('標稱膠量', '建議的膠量：可行窗口左界 ÷ (1 − 容差)。括號為需求倍數。', 'mL（×需求）')}${head('可行窗口', '左＝達到覆蓋目標的最少膠量，右＝溢膠不超過上限的最多膠量（需求倍數）。餘裕＝標稱膠量兩側離邊界還有多少，需 ≥ 容差。', '×需求')}${head('膠量設定', '達到標稱膠量的壓力（或轉速）與移動速度；單點是開膠時間。滑到格子可看實際平均速度。')}${head('覆蓋', '上：標稱膠量的覆蓋。下：膠量 ±容差內最差的覆蓋，判定看這個。滑到格子可看每個膠量點。', '%')}${head('溢出', '上：標稱膠量的溢出熱源距離。下：膠量 ±容差內最差的值。', 'mm')}${head('夾氣', '標稱膠量壓合後的夾氣處數 / 面積。', '處 / mm²')}${head('週期', '點膠動作完成時間（含收尾，不含上下料）。', 's')}${head('膠條', '拉細倍率＝針嘴內孔截面 ÷ 膠條截面＝平均移動速度 ÷ 出膠速度；0.7–1.5 為良好。下方是針嘴內徑。滑到格子看說明。')}${head('', '套用會把參數與網格設成該列的結果，按「模擬壓合」可重現；請再以透明板在 −容差／標稱／+容差 各試一片。')}</tr></thead><tbody>
+      <p class="opt-meta">${esc(o.describe)}　需求 ${fmt(r.required, 3)} mL　${esc(levelOf(r.level ?? 2).name)}：${r.plan?.geometries ?? '—'} 組幾何、試算 ${r.evaluations} 次${o.elapsed ? `、耗時 ${clockText(o.elapsed)}` : ''}${tip(`篩選與找窗口用 ${fmt(r.searchCell, 2)} mm 網格；前幾名與每種圖樣最好的一組以 ${fmt(r.verifyCell, 2)} mm 網格在膠量 ±${bandPct}% 內 ${r.band} 個點複核。${r.nozzle === 'auto' || r.space?.varies.speed ? `每組幾何的${[r.nozzle === 'auto' ? '針嘴' : '', r.space?.varies.speed ? '移動速度' : ''].filter(Boolean).join('與')}是先算好再壓合的：在壓力（轉速）範圍內鋪得出 ${fmt(r.sizing?.lowFactor, 2)}–${fmt(r.sizing?.needFactor, 2)}× 需求、膠條最接近針嘴、週期不超過 ${fmt(r.cycleRef, 0)} s 參考。` : ''}`)}${r.sizing?.tooSlow ? `<small class="warn">${r.sizing.tooSlow} 組在速度範圍內走完路徑都超過 180 s，已略過</small>` : ''}${r.sizing?.limited ? `<small class="warn">${r.sizing.limited} 組在設備範圍內出不了需要的膠量</small>` : ''}</p>
+      ${anyPass || o.stopped ? '' : '<p class="note warn-note">沒有設定在膠量容差內同時達到所有目標；下表依差距排序。</p>'}
+      <div class="opt-table"><table class="cmp opt"><thead><tr><th>#</th>${head('判定', '綠色「達標」＝在細網格、膠量 ±容差內每個點都達到所有目標：覆蓋、溢膠、膠層壓到墊片，以及有填的溫升與壓合時間上限。綠框「邊緣達標」＝也達標，但最差溢膠離上限不到一個網格（計算誤差內），同一段膠量內排在穩健的後面。覆蓋那一側不分邊緣：標稱膠量就是選在膠量少一個容差時剛好達到覆蓋目標，每組的最差覆蓋都貼在目標上。待複核＝粗網格窗口夠寬、尚未複核；未完成＝只篩選；窗口不足＝標稱達標但窗口比容差窄。滑到每格可看細節；每一種判定的白話說明在視窗最下方的「判定名詞解釋」。')}${head('路徑', '圖樣與幾何：間距、邊界內縮（mm）；針嘴與設定速度（自動選時每組不同）。')}${head('標稱膠量', '建議的膠量：可行窗口左界 ÷ (1 − 容差)。括號為需求倍數。', 'mL（×需求）')}${head('可行窗口', '左＝達到覆蓋目標（與溫升上限）的最少膠量，右＝溢膠不超過上限、膠層又壓得到墊片（且來得及）的最多膠量（需求倍數）。餘裕＝標稱膠量兩側離邊界還有多少，需 ≥ 容差。', '×需求')}${head('膠量設定', '達到標稱膠量的壓力（或轉速）與移動速度；單點是開膠時間。滑到格子可看實際平均速度。')}${head('覆蓋', '上：標稱膠量的覆蓋。下：膠量 ±容差內最差的覆蓋，判定看這個。滑到格子可看每個膠量點。', '%')}${head('溢出', '上：標稱膠量的溢出熱源距離。下：膠量 ±容差內最差的值。', 'mm')}${head('膠層', '壓合結束時的膠層厚度。等於設定的間隙＝壓到墊片；比較厚表示保壓時間不夠或壓合力推不動，熱阻會變高，不算達標。', 'mm')}${head('溫升', '膠層這一段的溫升。上：標稱膠量。下：膠量 ±容差內最高的值。', '°C')}${head('夾氣', '標稱膠量壓合後的夾氣處數 / 面積。', '處 / mm²')}${head('壓合', '上板從接觸膠到壓到墊片所花的時間；沒壓到的列是停下來的時間。下：膠量 ±容差內最久的值。')}${head('週期', '點膠動作完成時間（含收尾，不含上下料）。', 's')}${head('膠條', '拉細倍率＝針嘴內孔截面 ÷ 膠條截面＝平均移動速度 ÷ 出膠速度；0.7–1.5 為良好。下方是針嘴內徑。滑到格子看說明。')}${head('', '套用會把參數與網格設成該列的結果，按「模擬壓合」可重現；請再以透明板在 −容差／標稱／+容差 各試一片。')}</tr></thead><tbody>
       ${rows
         .map(
           (x, i) =>
-            `<tr class="${i === 0 && x.pass ? 'top' : ''}"><td>${i + 1}</td><td>${rowVerdict(x)}</td><td class="geo">${geoCell(x)}</td><td>${fmt(x.depositedMl, 3)}<small>${fmt(x.volumeRatio, 2)}×</small></td><td>${windowCell(x)}</td><td>${knobCell(x)}</td><td>${metricCell(x, 'coveredPercent', '%', 1, (w) => w < S.goals.coverage)}</td><td>${metricCell(x, 'squeezeOutMm', 'mm', 1, (w) => w > S.goals.overflow)}</td><td>${x.voidCount} / ${fmt(x.voidAreaMm2, 1)}</td><td class="${x.cycleOk ? '' : 'warn'}">${fmt(x.cycle, 1)}</td><td>${beadRowCell(x)}</td><td class="row-actions"><button class="chip-btn" data-opt-apply="${i}">套用</button><button class="chip-btn" data-opt-save="${i}">存成情境</button></td></tr>`,
+            `<tr class="${i === 0 && x.pass ? 'top' : ''}"><td>${i + 1}</td><td>${rowVerdict(x)}</td><td class="geo">${geoCell(x)}</td><td>${fmt(x.depositedMl, 3)}<small>${fmt(x.volumeRatio, 2)}×</small></td><td>${windowCell(x)}</td><td>${knobCell(x)}</td><td>${metricCell(x, 'coveredPercent')}</td><td>${metricCell(x, 'squeezeOutMm')}</td><td>${metricCell(x, 'bondLineMm')}</td><td>${metricCell(x, 'rise')}</td><td>${x.voidCount} / ${fmt(x.voidAreaMm2, 1)}</td><td>${metricCell(x, 'pressTime')}</td><td class="${x.cycleOk ? '' : 'warn'}">${fmt(x.cycle, 1)}</td><td>${beadRowCell(x)}</td><td class="row-actions"><button class="chip-btn" data-opt-apply="${i}">套用</button><button class="chip-btn" data-opt-save="${i}">存成情境</button></td></tr>`,
         )
         .join('')}
       </tbody></table></div>`
@@ -2383,13 +2550,13 @@ $('#optimize-body').addEventListener('change', (e) => {
       else set.delete(el.dataset.option);
       if (!set.size) {
         toast('至少要選一種圖樣', 'error');
-        return renderOptimize();
+        return renderLater($('#optimize-body'), renderOptimize);
       }
       spec.options = SEARCH_PATTERNS.filter((t) => set.has(t));
     }
     S.optOptions = { ...S.optOptions, vars: { ...vars, [el.dataset.var]: spec } };
     store.set('tim-opt', JSON.stringify(S.optOptions));
-    return renderOptimize();
+    return renderLater($('#optimize-body'), renderOptimize);
   }
   const k = el.dataset.opt;
   if (!k) return;
@@ -2399,13 +2566,15 @@ $('#optimize-body').addEventListener('change', (e) => {
     persistDose();
     renderDose();
     requestCalibration();
-    if (!S.optimize?.running) renderOptimize();
+    if (!S.optimize?.running) renderLater($('#optimize-body'), renderOptimize);
     return;
   }
   const o = { ...S.optOptions };
   if (k === 'nozzle' || k === 'standoff') o[k] = el.value;
-  else if (k === 'cycleLimit') o.cycleLimit = el.value.trim() ? Number(el.value) : null;
-  else {
+  else if (k === 'cycleLimit') {
+    if (!el.checkValidity()) return toast('請輸入欄位範圍內的數值', 'error');
+    o.cycleLimit = el.value.trim() ? Number(el.value) : null;
+  } else {
     if (!el.value.trim() || !el.checkValidity()) return toast('請輸入欄位範圍內的數值', 'error');
     const v = Number(el.value);
     if (k === 'tolerance') o.tolerance = v / 100;
@@ -2414,7 +2583,7 @@ $('#optimize-body').addEventListener('change', (e) => {
   }
   S.optOptions = o;
   store.set('tim-opt', JSON.stringify(o));
-  if (!S.optimize?.running) renderOptimize();
+  if (!S.optimize?.running) renderLater($('#optimize-body'), renderOptimize);
 });
 async function runOptimize() {
   const opt = S.optOptions;
@@ -2456,7 +2625,7 @@ async function runOptimize() {
   if ($('#optimize-dialog').open) renderOptimize();
   else if (S.optimize.result) toast(S.optimize.stopped ? '自動最佳化已停止，部分結果在「自動最佳化」中' : '自動最佳化完成，結果在「自動最佳化」中', 'ok');
 }
-const METRIC_KEYS = ['depositedMl', 'requiredMl', 'volumeRatio', 'coveredPercent', 'squeezeOutMm', 'voidCount', 'voidAreaMm2', 'rise', 'cycle', 'pressTime', 'airMode'];
+const METRIC_KEYS = ['depositedMl', 'requiredMl', 'volumeRatio', 'coveredPercent', 'squeezeOutMm', 'voidCount', 'voidAreaMm2', 'rise', 'cycle', 'pressTime', 'airMode', 'bondLineMm', 'gapMm', 'stalled'];
 /** Settings of one result row: its path type and geometry, the tuned drive and motion, the grid it used. */
 function candidateEntry(x) {
   const o = S.optimize;
@@ -2509,7 +2678,8 @@ $('#optimize-body').addEventListener('click', (e) => {
     el.disabled = true;
     return S.optimize?.pool?.close();
   }
-  const rows = S.optimize?.result?.candidates || [];
+  // The rows as they are shown: judged and ordered by the current goals.
+  const rows = optResult()?.candidates || [];
   if (el.dataset.optSave !== undefined) return addScenario(candidateEntry(rows[Number(el.dataset.optSave)]));
   if (el.dataset.optApply !== undefined) {
     const x = rows[Number(el.dataset.optApply)];
@@ -2527,7 +2697,8 @@ $('#optimize-body').addEventListener('click', (e) => {
     }
   }
 });
-persistScenarios();
+loadSavedScenarios();
+showScenarioCount();
 
 // ───────────────────────── exports ─────────────────────────
 function download(content, name, type) {
@@ -2571,7 +2742,8 @@ function exportRecord() {
     issues: S.run.issues,
     summary: S.run.summary,
     motion: S.run.motion,
-    toleranceCheck: S.tolCheck && !S.tolCheck.stale ? { settings: S.tolCheck.settings, goals: S.tolCheck.goals, rows: S.tolCheck.rows, verdict: S.tolCheck.verdict } : null,
+    goals: S.goals,
+    toleranceCheck: toleranceView(),
     compression: S.press && !S.press.stale ? { settings: S.press.settings, summary: S.press.result.summary, voids: S.press.result.voids.slice(0, 50), warnings: S.press.result.warnings, baseline: S.pressBaseline } : null,
     baseline: S.baseline ? { config: S.baseline.config, summary: S.baseline.summary } : null,
     view: { mode: scene.mode, projection: scene.projection, isoCorner: scene.isoCorner, freeOrbit: scene.freeOrbit, time: S.frame.t, cameraPosition: scene.camera.position.toArray(), cameraTarget: scene.controls.target.toArray() },
@@ -2628,7 +2800,8 @@ function exportReport() {
     bead: beadMatch(S.run),
     stack: stackedBead(S.run),
     press: pressed ? pressed.result : null,
-    tolerance: S.tolCheck && !S.tolCheck.stale ? S.tolCheck : null,
+    tolerance: toleranceView(),
+    judgement: pressed ? judge(metricsOf(S.run, pressed.result), S.goals) : null,
     goals: S.goals,
     rheology: squeezeRheology(S.config, S.heat),
     image: scene.screenshot(),
@@ -2691,20 +2864,21 @@ $('#help-body').innerHTML = `
   <li><b>播放</b>：空白鍵播放／暫停，← → 前後移動 0.05 s；拖曳時間軸或點曲線跳到該時刻，游標在曲線上移動會顯示當時的數值；時間軸上的標記可跳到關膠、到位、抬針、退離。完整快速鍵見右上的鍵盤圖示。</li>
   <li><b>復原與自動保存（v3.0）</b>：每次變更設定都會記一步，右上的箭頭或 Ctrl+Z／Ctrl+Y 可復原、重做。設定會自動存在這台電腦的瀏覽器，下次開啟接著用；結果卡最下方可匯出「配置 JSON」，也能用「匯入配置」讀回。</li>
   <li><b>膠溫（v3.0）</b>：膠材設備頁的「膠溫」。膏體越熱越稀；氣壓式的出膠量對溫度很敏感（Tgrease 約每 °C 10%、Tputty 約 6%，活化能為 AI 初估），P300 容積式不受影響。壓合也用同一個溫度。</li>
-  <li><b>公差檢查（v3.0）</b>：壓合後在結果卡輸入膠量公差（±%）與間隙公差（±mm），會再壓兩次：「膠少・間隙大」看覆蓋與熱阻最差的情況，「膠多・間隙小」看溢膠最多的情況，並和目標比較。</li>
+  <li><b>公差檢查（v3.0）</b>：壓合後在結果卡輸入膠量公差（±%）與間隙公差（±mm），會再壓兩次：「膠少・間隙大」看覆蓋與熱阻最差的情況，「膠多・間隙小」看溢膠最多、也最難壓到墊片的情況，並和目標比較。改了目標會立刻重新判定，不用重壓。</li>
+  <li><b>目標（v3.2）</b>：「情境比較」和「自動最佳化」最上面的目標共用一份：覆蓋率、溢膠上限，加上可以不填的溫升上限與壓合時間上限。另外一律要求<b>膠層壓到墊片</b>：保壓時間不夠或壓合力推不動時，膠層會停在比間隙厚的地方，熱阻變高，就算覆蓋和溢膠都合格也不算達標。結果卡、公差檢查、情境比較、最佳化結果和報告都用同一份目標判定，改了就全部一起重算。</li>
   <li><b>用透明板校正壓合（v3.0）</b>：壓合頁的「用透明板實測校正壓合」。點一顆膠、秤重、用已知的力壓一段時間、量攤開的直徑，就能反推壓合用的稠度 K 或降伏應力，壓合時間與「壓不壓得到墊片」才有依據。</li>
   <li><b>需要注意／模型界線（v3.0）</b>：結果卡把需要調整設定的項目（埋針、膠條被拉細、壓不到墊片、熱源內夾氣…）列在「需要注意」，模型沒算到的部分收在「模型界線與說明」。</li>
   <li><b>報告（v3.0）</b>：結果卡最下方「報告」匯出一頁 HTML（設定、結果、壓合、公差檢查與 3D 畫面），用瀏覽器開啟後可列印成 PDF。</li>
   <li><b>模擬壓合</b>：結果卡的「模擬壓合」顯示透明板以定力壓到墊片、膠膜擴散、氣泡壓縮／遷移／排出與靜置後回脹；可切換「前緣時序」著色。</li>
-  <li><b>上方工具列</b>：「自動最佳化」搜尋膠量 ±容差（預設 ±10%）內都達標、膠量最少的設定；膠量相差 3% 以內時，最差溢膠離上限不到一個網格的標「邊緣達標」、排在後面，其餘選膠條較好、週期較短、壓力有調整餘裕的。「情境比較」一次比較所有存下的情境。</li>
+  <li><b>上方工具列</b>：「自動最佳化」搜尋膠量 ±容差（預設 ±10%）內都達標、膠量最少的設定；搜尋後才改目標、容差或週期上限時，結果會照新的條件重新判定並標示「需重新搜尋」的列；膠量相差 3% 以內時，最差溢膠離上限不到一個網格的標「邊緣達標」、排在後面，其餘選膠條較好、週期較短、壓力有調整餘裕的。「情境比較」一次比較所有存下的情境。</li>
   <li><b>搜尋變數</b>：自動最佳化的「搜尋變數」表裡，每個變數都可選「固定（用目前設定）」或「搜尋」——圖樣種類（蛇形、螺旋、米字形、單點、中心線，可勾選）、路徑間距、邊界內縮、螺旋起點（外向內／中心向外）、移動速度；範圍留空為自動，也可自己輸入。膠量一定搜尋。表下方顯示總組合數；每種圖樣的最佳組都會找膠量窗口並複核，方便比較。</li>
   <li><b>針嘴與速度自動選</b>：針嘴選「自動」、速度選「搜尋」時，每組幾何先算好要用哪支針嘴、多快：在壓力（轉速）範圍內鋪得出整個膠量範圍、膠條最接近針嘴大小、週期不超過週期上限（未設定時以 30 s 為參考）。壓合結果主要由圖樣決定、幾乎不受速度與針嘴影響，所以速度不增加組數。出不了需要的膠量時，表格會標「設備上限 x×」，說明是針嘴、壓力或速度卡住。</li>
   <li><b>針嘴離面高度（v3.1）</b>：自動最佳化把「針嘴碰到膠」當成不能用的結果——一趟的膠高於針嘴（埋針），或路徑重複經過時碰到前一趟疊起來的膠。搜尋變數表的「針嘴離面高度」預設「自動上調」：會碰到就把針嘴每次提高 1 mm 重算，直到不碰為止，膠條欄會寫出調到幾 mm；選「固定」則會碰到的結果判為「碰針」。調得比膠條自然高度的 2 倍還高時，膠會先懸空再落下（模型沒有算），表格標「偏高」，同樣膠量時排在後面。模型有算針嘴把膠壓扁、往兩側推開；沒有算膠沾在針上被帶走、牽絲，也沒有算膠堆自重攤平（所以疊高偏高、上調的量偏保守）。</li>
-  <li><b>判定名詞解釋（v3.1.1）</b>：自動最佳化視窗最下方列出「判定」欄會出現的每一種結果（達標、邊緣達標、碰針、設備限制、超過週期、窗口不足、覆蓋差、溢膠超、未全部達標、待複核、未完成），用白話說明它的意思和該怎麼辦；前面先解釋膠量窗口、膠量容差、複核、粗細網格四個詞。可以收合，搜尋中也看得到。</li>
+  <li><b>判定名詞解釋（v3.1.1）</b>：自動最佳化視窗最下方列出「判定」欄會出現的每一種結果（達標、邊緣達標、碰針、設備限制、超過週期、膠層沒到位、窗口不足、覆蓋差、溢膠超、溫升超、壓合超、需重新搜尋、未全部達標、待複核、未完成），用白話說明它的意思和該怎麼辦；前面先解釋膠量窗口、膠量容差、複核、粗細網格四個詞。可以收合，搜尋中也看得到。</li>
   <li><b>說明在「?」裡</b>：介面上的小圓圈問號，游標移過去（手機點一下）就會顯示該項的說明；表格裡的判定、膠條、覆蓋等格子也可以移過去看細節。</li>
   <li><b>夾氣顏色</b>：壓合畫面下方工具列可切換夾氣顏色（洋紅、藍、黃、黑），遇到和膠材相近的顏色時換一個；選擇會記在這台電腦。</li>
   <li><b>最佳化精細度</b>：快速／標準／精細／極精細四級，越精細候選越多、找窗口與複核的組數越多、網格越細；選級時會依這台電腦試算一次估出時間。搜尋分散在多個執行緒並行；搜尋中可按「停止搜尋」，會保留已完成的部分結果（標示「未複核」者不能當最終建議）。只有在細網格、容差內多個膠量都達標的結果才算「達標」（最差溢膠離上限不到一個網格的標「邊緣達標」）；前幾名與每種圖樣最好的一組會複核；套用時網格會設成該結果使用的網格。</li>
-  <li><b>情境</b>：覺得不錯的參數按結果卡的「存成情境」（未壓合會自動先算），再改參數繼續試；「情境比較」依「覆蓋 ≥ 目標、溢膠 ≤ 上限、膠量最少」排序，可載入、改名、刪除、匯出 CSV／JSON。情境存在這台電腦的瀏覽器。</li>
+  <li><b>情境</b>：覺得不錯的參數按結果卡的「存成情境」（未壓合會自動先算），再改參數繼續試；「情境比較」依目標（覆蓋、溢膠、膠層壓到墊片，與有填的溫升、壓合時間上限）判定，達標者膠量少的在前，可載入、改名、刪除、匯出 CSV／JSON。情境存在這台電腦的瀏覽器；瀏覽器存不下時會明講，請改用匯出 JSON 備份。</li>
   <li><b>疊高</b>：路徑重複經過的地方（例如米字形每條來回、中心反覆經過、轉角）膠會疊起來。模擬依出膠順序一格一格把膠鋪上去：後面那趟落在先前的膠上；針嘴離下面的膠變近時，新出的膠會被針嘴壓扁、變寬；高出針嘴的膠會被針嘴推到兩側。3D 畫面、結果卡的「膠高 / 寬」與壓合都用這同一份膠形。疊到針嘴高度時警告「針嘴碰到前一道膠」（針頭沾膠、拖絲沒有算），自動最佳化也會當作埋針扣分。</li>
   <li><b>針嘴與膠條</b>：同樣每 mm 膠量下，膠條的高與寬由針嘴離面高度決定；針嘴內徑決定出膠量與膠條品質。結果卡的拉細倍率（針嘴內孔截面 ÷ 膠條截面）0.7–1.5 視為良好，偏大代表膠條被拉細，偏小代表堆疊；匹配內徑 ≈ √(4 × 每 mm 膠量 / π)。間隙很薄、膠又很黏時，細針嘴出膠慢、粗針嘴膠條被拉細，需要在膠條與週期之間取捨。</li>
   <li><b>曲線</b>：退離完成後的灰色區域是「尾膠結算」——模型繼續積分關膠後逐漸衰減的出膠，讓體積帳目完整，並非機台等待時間；週期時間以「動作完成」計。</li>

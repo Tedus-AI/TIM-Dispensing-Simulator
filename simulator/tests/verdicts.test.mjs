@@ -9,7 +9,7 @@ const css = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');
 
 test('every verdict has a label, a badge style, a plain explanation and what to do about it', () => {
   const ids = Object.keys(VERDICTS);
-  assert.deepEqual(ids, ['pass', 'marginal', 'needle', 'equipment', 'cycle', 'narrow', 'short', 'over', 'both', 'partial', 'pending', 'unfinished']);
+  assert.deepEqual(ids, ['pass', 'marginal', 'needle', 'equipment', 'cycle', 'seat', 'narrow', 'short', 'over', 'both', 'hot', 'slow', 'recheck', 'partial', 'pending', 'unfinished']);
   const labels = new Set();
   for (const id of ids) {
     const v = VERDICTS[id];
@@ -47,9 +47,9 @@ test('the table takes every verdict from the list: no badge text of its own', ()
   const used = [...body.matchAll(/verdict\(\s*(?:text \? )?'(\w+)'(?: : '(\w+)')?/g)].flatMap((m) => [m[1], m[2]].filter(Boolean));
   assert.ok(used.length >= 9, `found ${used.length}`);
   for (const id of used) assert.ok(VERDICTS[id], `${id} is explained`);
-  // The numbered ones go through missLabel (short, over or both); the rest are named directly.
+  // Coverage and overflow go through missedAmount (short, over or both); the rest are named directly.
   for (const id of Object.keys(VERDICTS).filter((k) => !['over', 'both'].includes(k))) assert.ok(used.includes(id), `${id} is given by the table`);
-  assert.match(body, /missLabel\(/);
+  assert.match(body, /missedAmount\(/);
   // No verdict is written out in the table code any more.
   assert.doesNotMatch(body, /badge\('(?:ok|mid|no)-badge'/);
   for (const v of Object.values(VERDICTS)) if (!/x/.test(v.label)) assert.ok(!body.includes(`'${v.label}'`), `${v.label} is not repeated`);
