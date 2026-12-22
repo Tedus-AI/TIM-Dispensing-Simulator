@@ -6,8 +6,9 @@ import { fromRegistry, PARAMETER_RANGES } from './engine.js';
 import { PRESS_DEFAULTS, AIR_MODES } from './compression.js';
 import { MATERIALS } from './materials.js';
 import { GOAL_DEFAULTS } from './goals.js';
-import { OPTIMIZE_DEFAULTS, VARS_DEFAULT, SEARCH_PATTERNS, SEARCH_LEVELS } from './optimize.js';
+import { OPTIMIZE_DEFAULTS, OBJECTIVES, VARS_DEFAULT, SEARCH_PATTERNS, SEARCH_LEVELS } from './optimize.js';
 import { TOLERANCE_DEFAULTS } from './tolerance.js';
+import { PLATES, plateOf } from './overflow.js';
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const plainText = (v, max = 80) => (typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, max) : '');
@@ -50,6 +51,7 @@ export const HEAT_FIELDS = Object.freeze({
   cellSize: number(0.2, 10),
   power: number(0, 10000),
   airMode: oneOf(...AIR_MODES),
+  plate: oneOf(...PLATES),
   pressKgf: number(0.01, 5000),
   pressSpeed: number(0.01, 100),
   settleTime: number(0, 3600),
@@ -84,7 +86,10 @@ export function readSettings(raw, registry, defaults) {
     config.workpieceKind = 'imported';
     config.workpieceFile = Object.fromEntries(Object.entries(f).filter(([, v]) => typeof v === 'string' || Number.isFinite(v)).map(([k, v]) => [k, typeof v === 'string' ? plainText(v, 200) : v]));
   }
-  const heat = readFields(raw.heat ?? raw.heatSource, HEAT_FIELDS, defaults.heat, 'heatSource', problems);
+  const saved = raw.heat ?? raw.heatSource;
+  const heat = readFields(saved, HEAT_FIELDS, defaults.heat, 'heatSource', problems);
+  // Saved before v3.3, when everything was pressed with a glass plate: it stays that way, whatever new settings use.
+  if (isObject(saved) && saved.plate === undefined) heat.plate = plateOf(saved);
   if (heat.holdTime === null) heat.holdTime = PRESS_DEFAULTS.holdTime;
   const pattern = readFields(raw.pattern, PATTERN_FIELDS, defaults.pattern, 'pattern', problems);
   return { config, heat, pattern, problems };
@@ -135,6 +140,9 @@ export function readScenario(raw, registry, defaults, id) {
   metrics.airMode = AIR_MODES.includes(m.airMode) ? m.airMode : null;
   if (problems.length) return { scenario: null, problems };
   metrics.gapMm = s.heat.gap;
+  metrics.plate = plateOf(s.heat);
+  // Before v3.3 the one overflow value was the farthest grid cell; which part of the edge stays inside is not known.
+  metrics.squeezeOutMaxMm = COUNT.ok(m.squeezeOutMaxMm) ? m.squeezeOutMaxMm : null;
   if ([null, 'yield', 'time'].includes(m.stalled) && COUNT.ok(m.bondLineMm)) Object.assign(metrics, { bondLineMm: m.bondLineMm, stalled: m.stalled });
   else {
     const mm = bondLineFromRise({ ...s, metrics });
@@ -158,12 +166,24 @@ export const GOAL_FIELDS = Object.freeze({
   pressTime: number(0, 86400, { orNull: true, above: true }),
 });
 export const readGoals = (raw) => readFields(raw, GOAL_FIELDS, GOAL_DEFAULTS, 'goals', []);
-export const readTolerance = (raw) => readFields(raw, { dose: number(0, 0.4), gap: number(0, 5, { orNull: true }) }, TOLERANCE_DEFAULTS, 'tolerance', []);
+/**
+ * The dose and gap tolerances, null for automatic. Before v3.3 the tolerance check and the optimiser kept a dose
+ * tolerance each, 10 % unless changed; now they share this one, so a value someone set in either place carries over
+ * (`optimizer`: the saved optimiser settings) and an untouched 10 % becomes automatic.
+ */
+export const TOLERANCE_VERSION = 2;
+export function readTolerance(raw, optimizer = null) {
+  const share = number(0, 0.4);
+  const saved = isObject(raw) ? raw : {};
+  const dose = saved.version === TOLERANCE_VERSION ? saved.dose : ([saved.dose, optimizer?.tolerance].find((v) => share.ok(v) && v !== 0.1) ?? null);
+  return readFields({ ...saved, dose }, { dose: number(0, 0.4, { orNull: true }), gap: number(0, 5, { orNull: true }) }, TOLERANCE_DEFAULTS, 'tolerance', []);
+}
 export const readDose = (raw, defaults) => readFields(raw, { value: number(0, 1e6), unit: oneOf('factor', 'ml', 'g'), knob: oneOf('drive', 'motion'), pointKnob: oneOf('drive', 'motion') }, defaults, 'dose', []);
 export const readSpeed = (raw) => readFields(raw, { ratio: number(0.25, 6), runs: number(0, 1e9) }, { ratio: 1, runs: 0 }, 'speed', []);
 export function readOptimizer(raw) {
   const fields = {
-    tolerance: number(0, 0.4),
+    tolerance: number(0, 0.4, { orNull: true }),
+    objective: oneOf(...OBJECTIVES),
     knob: oneOf('drive', 'motion'),
     nozzle: oneOf('auto', 'fixed', 'match'),
     standoff: oneOf('raise', 'fixed'),

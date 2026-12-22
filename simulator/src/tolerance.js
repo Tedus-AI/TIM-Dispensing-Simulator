@@ -6,14 +6,24 @@
 // A drifting dispenser changes its flow at the same path and timing, so every deposit cell scales alike.
 import { judge } from './goals.js';
 
-export const TOLERANCE_DEFAULTS = Object.freeze({ dose: 0.1, gap: null });
+// null = automatic: the dispenser's usual drift, and 10 % of the gap.
+export const TOLERANCE_DEFAULTS = Object.freeze({ dose: null, gap: null });
 export const MIN_GAP = 0.02; // mm, the squeeze estimate's lower limit
+
+/**
+ * Usual drift of the dispensed volume by dispenser (v3.3): time-pressure ±10 % (it follows the paste's viscosity,
+ * i.e. temperature and age, and the syringe's fill level), a progressive-cavity pump ±3 % (it meters by its
+ * geometry). Engineering assumptions, not measured on this equipment.
+ */
+export const DOSE_TOLERANCE = Object.freeze({ R75: 0.1, P300: 0.03 });
+export const doseToleranceOf = (architecture) => DOSE_TOLERANCE[architecture] ?? DOSE_TOLERANCE.R75;
 
 /** Gap tolerance used when none is set: 10 % of the gap, to 0.01 mm. */
 export const defaultGapTolerance = (gap) => Math.max(0.01, Math.round(gap * 10) / 100);
 
 /** The three cases of a check: nominal, lean (−dose, +gap) and rich (+dose, −gap). */
-export function toleranceCases(gap, { dose = TOLERANCE_DEFAULTS.dose, gap: gapTol = null } = {}) {
+export function toleranceCases(gap, { dose: doseTol = null, gap: gapTol = null, architecture } = {}) {
+  const dose = doseTol ?? doseToleranceOf(architecture);
   const dg = gapTol ?? defaultGapTolerance(gap);
   return [
     { id: 'nominal', label: '標稱', dose: 1, gap },
@@ -45,6 +55,7 @@ export function toleranceRow(c, squeeze, goals) {
       volumeRatio: s.volumeRatio,
       coveredPercent: s.coveredPercent,
       squeezeOutMm: s.squeezeOutMm,
+      squeezeOutMaxMm: s.squeezeOutMaxMm,
       voidCount: s.voidCount,
       voidAreaMm2: s.voidAreaMm2,
       bondLineMm: s.thermal.bondLineMm,
@@ -69,6 +80,7 @@ export function toleranceVerdict(rows) {
     pass: rows.every((r) => r.pass),
     coverage: Math.min(...rows.map((r) => r.coveredPercent)),
     overflow: Math.max(...rows.map((r) => r.squeezeOutMm)),
+    farthest: Math.max(...rows.map((r) => r.squeezeOutMaxMm ?? r.squeezeOutMm)),
     rise: Math.max(...rows.map((r) => r.rise)),
     pressTime: Math.max(...rows.map((r) => r.pressTime ?? 0)),
     resistance: Math.max(...rows.map((r) => r.resistance)),

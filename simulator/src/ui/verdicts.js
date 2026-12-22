@@ -1,7 +1,8 @@
 // The verdicts a row of the optimiser table can get (v3.1.1), in the order the glossary lists them. The table
 // takes its badge text and style from here and the glossary under the table explains each one in everyday
 // words, so the two cannot drift apart. `plain` says what it means; `todo` says what to do about it.
-import { OPTIMIZE_DEFAULTS, STANDOFF_MAX } from '../optimize.js';
+import { STANDOFF_MAX } from '../optimize.js';
+import { DOSE_TOLERANCE } from '../tolerance.js';
 import { limited } from '../goals.js';
 
 const digits = (v, d) => Number(v).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -33,19 +34,22 @@ export const GOAL_TEXT = Object.freeze({
   rise: (g) => `溫升 ≤ ${g.rise} °C`,
   pressTime: (g) => `壓合 ≤ ${pressTimeText(g.pressTime)}`,
 });
+/** What presses the glue, and what the overflow value stands for, in the same words everywhere (v3.3). */
+export const PLATE_NAMES = Object.freeze({ part: '實際組裝', glass: '透明板測試' });
+export const OVERFLOW_TEXT = '溢膠是「95% 的溢膠邊緣都在這個距離以內」的值，目標用它判定；最遠的一點另外列出。';
 export const goalsText = (g) => ['coverage', 'overflow', 'seat', ...(limited(g.rise) ? ['rise'] : []), ...(limited(g.pressTime) ? ['pressTime'] : [])].map((k) => GOAL_TEXT[k](g)).join('、');
 
 export const VERDICTS = Object.freeze({
   pass: {
     label: '達標',
     cls: 'ok-badge',
-    plain: '這組可以用。就算點膠機實際出的膠比設定少一點或多一點（在容差內），熱源都還是蓋得夠，膠不會溢出太遠，上板也壓得到墊片（膠層就是設定的間隙）；有設溫升或壓合時間上限的話也都沒超過。這個結論已經用細網格再算過一次確認。',
+    plain: '這組可以用。就算點膠機實際出的膠比設定少一點或多一點、組裝間隙也大一點或小一點（都在公差內），熱源都還是蓋得夠，膠不會溢出太遠，上板也壓得到墊片（膠層就是設定的間隙）；有設溫升或壓合時間上限的話也都沒超過。這個結論已經用細網格再算過一次確認。',
     todo: '按「套用」，再用透明板實際壓一片確認。',
   },
   marginal: {
     label: '邊緣達標',
     cls: 'mid-badge',
-    plain: '算過關，但很驚險。膠量偏多的時候，溢膠只比上限少一點點，少到比計算本身的誤差還小，實際做出來有可能超過。',
+    plain: '算過關，但很驚險。膠量偏多、間隙偏小的時候，溢膠只比上限少一點點，少到比計算本身的誤差還小，實際做出來有可能超過。',
     todo: '表裡有別的「達標」就先選那些。一定要用這組的話，請用透明板在膠量偏多的情況下確認溢膠。',
   },
   needle: {
@@ -75,19 +79,19 @@ export const VERDICTS = Object.freeze({
   narrow: {
     label: '窗口不足',
     cls: 'no-badge',
-    plain: '照建議的膠量點是合格的，但「可以用的膠量範圍」太窄。點膠機只要多出一點或少出一點膠，就會變成蓋不夠、溢太多或壓不到位，量產時不穩。',
-    todo: '放寬溢膠上限或降低覆蓋率目標；或把「膠量容差」改成你的設備實際會有的誤差。',
+    plain: '照建議的膠量點是合格的，但「可以用的膠量範圍」太窄。點膠機只要多出一點或少出一點膠，或間隙有一點出入，就會變成蓋不夠、溢太多或壓不到位，量產時不穩。',
+    todo: '放寬溢膠上限或降低覆蓋率目標；或把膠量、間隙的公差改成你的設備和組裝實際會有的誤差。',
   },
   short: {
     label: shortLabel('x'),
     cls: 'no-badge',
-    plain: '膠蓋得不夠，離覆蓋率目標還差 x 個百分點（x 是實際數字）。複核過的列，看的是膠量偏少時最差的情況。',
+    plain: '膠蓋得不夠，離覆蓋率目標還差 x 個百分點（x 是實際數字）。複核過的列，看的是膠量偏少、間隙偏大時最差的情況。',
     todo: '增加膠量、把路徑間距縮小，或換一種圖樣。',
   },
   over: {
     label: overLabel('x'),
     cls: 'no-badge',
-    plain: '膠被壓到熱源外面太遠，比溢膠上限多出 x mm。複核過的列，看的是膠量偏多時最差的情況。',
+    plain: '膠被壓到熱源外面太遠，比溢膠上限多出 x mm（看的是 95% 的溢膠邊緣，不是最突出的那一點）。複核過的列，看的是膠量偏多、間隙偏小時最差的情況。',
     todo: '減少膠量、把邊界內縮加大，或放寬溢膠上限。',
   },
   both: {
@@ -111,7 +115,7 @@ export const VERDICTS = Object.freeze({
   recheck: {
     label: '需重新搜尋',
     cls: 'no-badge',
-    plain: '你在搜尋之後改過目標或膠量容差。這一列照建議的膠量點是合格的，但膠量多一點、少一點時合不合格，沒有照新的條件算過，所以先不算達標。',
+    plain: '你在搜尋之後改過目標或公差。這一列照建議的膠量點是合格的，但膠量或間隙有出入時合不合格，沒有照新的條件算過，所以先不算達標。',
     todo: '按「重新搜尋」，用新的條件再找一次。',
   },
   partial: {
@@ -137,8 +141,8 @@ export const VERDICTS = Object.freeze({
 // Words the explanations lean on, explained first.
 export const VERDICT_TERMS = Object.freeze([
   { term: '可以用的膠量範圍（膠量窗口）', plain: '同一種點法，膠太少會蓋不滿，膠太多會溢出去。從「剛好蓋得夠」到「再多就溢太遠」之間的膠量，就是窗口。窗口越寬，越不怕點膠機忽多忽少。' },
-  { term: '膠量容差', plain: `量產時每一次出的膠量都會有點出入（預設 ±${Math.round(OPTIMIZE_DEFAULTS.tolerance * 100)}%，可以自己改）。一組設定要在這個出入範圍內都合格，才算數。` },
-  { term: '複核', plain: '把「膠少一點、剛好、多一點」幾種情況，各用細網格重新算一遍。全部合格才給「達標」。' },
+  { term: '公差（膠量、間隙）', plain: `量產時每一次出的膠量、每一組的間隙都會有點出入（膠量預設氣壓式 ±${Math.round(DOSE_TOLERANCE.R75 * 100)}%、螺桿式 ±${Math.round(DOSE_TOLERANCE.P300 * 100)}%；間隙預設 ±10%；都可以自己改）。一組設定要在這些出入範圍內都合格，才算數。` },
+  { term: '複核', plain: '把「膠少一點又遇到間隙大、剛好、膠多一點又遇到間隙小」幾種情況，各用細網格重新算一遍。全部合格才給「達標」。' },
   { term: '粗網格、細網格', plain: '計算時把膠層切成很多小方格來算。格子越小越準，也越花時間。所以先用大格子快速找出有希望的組合，再用小格子確認。' },
 ]);
 

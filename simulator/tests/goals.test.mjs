@@ -74,7 +74,7 @@ test('each miss is put on the side of the dose window that causes it', () => {
 const heat = { shape: 'rectangle', width: 16, depth: 16, offsetX: 0, offsetY: 0, gap: 0.05, cellSize: 1, power: 40, ...PRESS_DEFAULTS, airMode: 'vent' };
 const config = { ...fromRegistry(registry, 'grease'), mode: 'pattern', speed: 14, diameter: 0.84, pathSettings: { ...heat, pattern: 'n', spacing: 5, edgeInset: 2 } };
 const goals = { coverage: 80, overflow: 6 };
-const options = { goals, tolerance: 0.1, nozzle: 'fixed', vars: { spacing: { search: false }, inset: { search: false }, speed: { search: false } }, searchCell: 1, keep: 1, verify: 1, bisections: 3 };
+const options = { goals, tolerance: 0.1, gapTolerance: 0, nozzle: 'fixed', vars: { spacing: { search: false }, inset: { search: false }, speed: { search: false } }, searchCell: 1, keep: 1, verify: 1, bisections: 3 };
 
 test('the search does not recommend a joint that is thicker than the gap', async () => {
   const free = await optimizeSettings(config, heat, options);

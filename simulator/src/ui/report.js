@@ -1,7 +1,7 @@
 // A one-page trial report as a self-contained HTML document (no external files): the settings that define the
 // trial, what the simulation found, the press and tolerance results, and the 3D view at the moment of export.
 // Opened in a browser it prints to PDF. Everything in it is labelled as an uncalibrated engineering estimate.
-import { goalsText, missedAll, pressTimeText, thicknessText } from './verdicts.js';
+import { PLATE_NAMES, goalsText, missedAll, pressTimeText, thicknessText } from './verdicts.js';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const fmt = (n, d = 2) => (Number.isFinite(n) ? Number(n).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d }) : '—');
@@ -66,9 +66,10 @@ export function buildReport(d) {
   const press = p
     ? table('壓合與熱阻', [
         d.judgement ? row('對目標判定', d.judgement.pass ? '達標' : `<b class="bad">未達標：${esc(missedAll(d.judgement))}</b>`, `目標：${goalsText(d.goals)}`) : '',
+        row('加壓板', PLATE_NAMES[p.plate], p.plate === 'part' ? '壓板等於元件大小；膠出了邊緣堆成圓角膠條' : '壓板比膠大，和透明板實測比對用'),
         row('壓合條件', `${fmt(pr.forceKgf, 1)} kgf、下降速度上限 ${fmt(pr.pressSpeed, 2)} mm/s`, `${d.airModeName}；網格 ${fmt(d.press.grid.cellSize, 2)} mm${pr.holdTime > 0 ? `；保壓上限 ${fmt(pr.holdTime, 0)} s` : ''}`),
         row('熱源覆蓋', `<b>${fmt(p.coveredPercent, 1)}%</b>`, `目標 ≥ ${d.goals.coverage}%`),
-        row('溢出熱源', `${fmt(p.squeezeOutMm, 1)} mm`, `上限 ${d.goals.overflow} mm；熱源外 ${fmt(p.outsideMl, 3)} mL`),
+        row('溢出熱源', `${fmt(p.squeezeOutMm, 1)} mm`, `95% 的溢膠邊緣在這個距離以內，最遠 ${fmt(p.squeezeOutMaxMm, 1)} mm；上限 ${d.goals.overflow} mm；熱源外 ${fmt(p.outsideMl, 3)} mL${p.plate === 'part' ? `；膠條最高約 ${fmt(p.filletHeightMm, 1)} mm` : ''}`),
         row('夾氣', `${fmt(p.voidCount, 0)} 處、${fmt(p.voidAreaMm2, 1)} mm²`, `熱源面積的 ${fmt(p.voidPercent, 1)}%`),
         row('膠層', `${thicknessText(pr.finalGapMm)} mm`, pr.stalled === 'yield' ? '壓不到墊片（降伏應力撐住壓合力）' : pr.stalled === 'time' ? '保壓時間內未壓到墊片' : `壓到墊片，花 ${pressTimeText(pr.pressTime)}${d.goals.pressTime > 0 ? `（上限 ${pressTimeText(d.goals.pressTime)}）` : ''}`),
         row('熱阻', `${fmt(p.thermal.resistance, 4)} K/W`, `θ ${fmt(p.thermal.impedanceCm2, 3)} °C·cm²/W = 膠層 ÷ k + 接觸熱阻 ${fmt(p.thermal.contactResistance, 2)}`),
@@ -78,10 +79,10 @@ export function buildReport(d) {
 
   const t = d.tolerance;
   const tol = t
-    ? `<section><h2>公差檢查</h2><p class="muted">膠量 ±${fmt(t.settings.dose * 100, 0)}%、間隙 ±${fmt(t.settings.gap, 2)} mm；目標：${esc(goalsText(t.goals))}。</p><table class="grid"><thead><tr><th>情況</th><th>膠量</th><th>間隙 mm</th><th>覆蓋 %</th><th>溢出 mm</th><th>夾氣 處</th><th>膠層 mm</th><th>溫升 °C</th><th>壓合時間</th><th>判定</th></tr></thead><tbody>${t.rows
+    ? `<section><h2>公差檢查</h2><p class="muted">膠量 ±${fmt(t.settings.dose * 100, 0)}%、間隙 ±${fmt(t.settings.gap, 2)} mm；目標：${esc(goalsText(t.goals))}。溢出為 95% 的溢膠邊緣以內的距離，括號為最遠的一點。</p><table class="grid"><thead><tr><th>情況</th><th>膠量</th><th>間隙 mm</th><th>覆蓋 %</th><th>溢出 mm</th><th>夾氣 處</th><th>膠層 mm</th><th>溫升 °C</th><th>壓合時間</th><th>判定</th></tr></thead><tbody>${t.rows
         .map(
           (r) =>
-            `<tr><th>${esc(r.label)}</th><td>${fmt(r.dose * 100, 0)}%</td><td>${fmt(r.gap, 3)}</td><td class="${r.short > 1e-9 ? 'bad' : ''}">${fmt(r.coveredPercent, 1)}</td><td class="${r.over > 1e-9 ? 'bad' : ''}">${fmt(r.squeezeOutMm, 1)}</td><td>${fmt(r.voidCount, 0)}</td><td class="${r.seated ? '' : 'bad'}">${fmt(r.bondLineMm, 3)}</td><td class="${r.hot > 1e-9 ? 'bad' : ''}">${fmt(r.rise, 2)}</td><td class="${r.slow > 1e-9 ? 'bad' : ''}">${pressTimeText(r.pressTime)}</td><td>${r.pass ? '達標' : `<b class="bad">${esc(missedAll(r))}</b>`}</td></tr>`,
+            `<tr><th>${esc(r.label)}</th><td>${fmt(r.dose * 100, 0)}%</td><td>${fmt(r.gap, 3)}</td><td class="${r.short > 1e-9 ? 'bad' : ''}">${fmt(r.coveredPercent, 1)}</td><td class="${r.over > 1e-9 ? 'bad' : ''}">${fmt(r.squeezeOutMm, 1)}（${fmt(r.squeezeOutMaxMm, 1)}）</td><td>${fmt(r.voidCount, 0)}</td><td class="${r.seated ? '' : 'bad'}">${fmt(r.bondLineMm, 3)}</td><td class="${r.hot > 1e-9 ? 'bad' : ''}">${fmt(r.rise, 2)}</td><td class="${r.slow > 1e-9 ? 'bad' : ''}">${pressTimeText(r.pressTime)}</td><td>${r.pass ? '達標' : `<b class="bad">${esc(missedAll(r))}</b>`}</td></tr>`,
         )
         .join('')}</tbody></table><p>${t.verdict.pass ? '公差內都達標。' : '<b class="bad">公差內有未達標的情況。</b>'}覆蓋最低 ${fmt(t.verdict.coverage, 1)}%、溢膠最多 ${fmt(t.verdict.overflow, 1)} mm、溫升最高 ${fmt(t.verdict.rise, 2)} °C。</p></section>`
     : '';
@@ -122,7 +123,7 @@ export function buildReport(d) {
   @media (max-width: 700px) { .cols { grid-template-columns: 1fr; } main { padding: 18px 16px; } }
 </style></head><body><main>
 <header><div><h1>TIM 點膠試驗報告</h1><p>${esc(d.describe)}</p><p>${esc(now.toLocaleString())}　TIM 點膠研究室 v${esc(d.version)}</p></div><span class="stamp">${esc(d.label)}</span></header>
-<figure><img src="${d.image}" alt="匯出時的 3D 畫面"><figcaption>匯出時的畫面：${esc(d.viewLabel)}${p ? '；透明板壓合後的膠層與夾氣' : ''}。所有零件與膠形為 mm 真實比例。</figcaption></figure>
+<figure><img src="${d.image}" alt="匯出時的 3D 畫面"><figcaption>匯出時的畫面：${esc(d.viewLabel)}${p ? `；${PLATE_NAMES[p.plate]}壓合後的膠層與夾氣` : ''}。所有零件與膠形為 mm 真實比例。</figcaption></figure>
 <div class="cols"><div>${inputs}</div><div>${results}${press}</div></div>
 ${tol}
 ${list('需要注意', issues, 'issues')}

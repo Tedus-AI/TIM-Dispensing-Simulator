@@ -59,7 +59,7 @@ export function pageTemplate(version) {
       <button class="ghost icon-only" id="redo" title="重做（Ctrl+Y）" disabled>${ICONS.redo}</button>
     </div>
     <div class="tool-group" role="group" aria-label="分析工具">
-      <button class="ghost" id="open-optimize" title="搜尋膠量容差內仍達標、膠量最少的設定">${ICONS.spark}<span>自動最佳化</span></button>
+      <button class="ghost" id="open-optimize" title="搜尋膠量與間隙有變動時仍達標、膠量最少（或溫升最低）的設定">${ICONS.spark}<span>自動最佳化</span></button>
       <button class="ghost" id="show-scenarios" title="已存情境的比較">${ICONS.list}<span>情境比較</span><em class="count" id="scenario-count" hidden></em></button>
     </div>
     <button class="ghost minor" id="show-sources" title="參數來源與假設">${ICONS.book}<span>來源</span></button>
@@ -174,7 +174,7 @@ export function pageTemplate(version) {
 </div>
 <dialog id="sources-dialog" class="dialog wide"><div class="dialog-head"><h2>參數來源與假設</h2><button data-close class="ghost">${ICONS.close}</button></div><p class="muted">「v1.0 更新」為本次查證後替換或新增的值；研究原檔 v0.3 不變。所有項目目前均未經實機驗證。</p><div class="table-scroll"><table><thead><tr><th>參數</th><th>值</th><th>類型</th><th>依據與出處</th></tr></thead><tbody id="source-rows"></tbody></table></div></dialog>
 <dialog id="scenarios-dialog" class="dialog wide"><div class="dialog-head"><h2>情境比較</h2><button data-close class="ghost">${ICONS.close}</button></div><div id="scenarios-body"></div></dialog>
-<dialog id="optimize-dialog" class="dialog wide resizable"><div class="dialog-head"><h2>自動最佳化（數值搜尋）<span class="tip" tabindex="0" role="img" aria-label="說明" data-tip="在目前條件下搜尋「膠量在 ±容差內變動仍達標、標稱膠量最少」的設定。這是模擬器上的數值搜尋，結果與模型同樣未經實機校準。視窗可拖曳右下角調整大小。">?</span></h2><button data-close class="ghost">${ICONS.close}</button></div><div id="optimize-body"></div></dialog>
+<dialog id="optimize-dialog" class="dialog wide resizable"><div class="dialog-head"><h2>自動最佳化（數值搜尋）<span class="tip" tabindex="0" role="img" aria-label="說明" data-tip="在目前條件下搜尋「膠量和間隙在公差內變動仍達標」的設定，排序可選膠量最少或溫升最低。這是模擬器上的數值搜尋，結果與模型同樣未經實機校準。視窗可拖曳右下角調整大小。">?</span></h2><button data-close class="ghost">${ICONS.close}</button></div><div id="optimize-body"></div></dialog>
 <dialog id="help-dialog" class="dialog"><div class="dialog-head"><h2>使用說明</h2><button data-close class="ghost">${ICONS.close}</button></div><div id="help-body"></div></dialog>
 <dialog id="keys-dialog" class="dialog"><div class="dialog-head"><h2>鍵盤快速鍵</h2><button data-close class="ghost">${ICONS.close}</button></div><div id="keys-body"></div></dialog>
 <div id="toast" popover="manual" role="status"></div>

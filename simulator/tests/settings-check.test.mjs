@@ -6,11 +6,12 @@ import { readFileSync } from 'node:fs';
 import { fromRegistry, simulate } from '../src/engine.js';
 import { estimateCompression, PRESS_DEFAULTS } from '../src/compression.js';
 import { metricsOf, OPTIMIZE_DEFAULTS } from '../src/optimize.js';
+import { TOLERANCE_DEFAULTS } from '../src/tolerance.js';
 import { GOAL_DEFAULTS } from '../src/goals.js';
-import { readSettings, readScenario, readGoals, readOptimizer, readTolerance, bondLineFromRise } from '../src/settings-check.js';
+import { readSettings, readScenario, readGoals, readOptimizer, readTolerance, TOLERANCE_VERSION, bondLineFromRise } from '../src/settings-check.js';
 
 const registry = JSON.parse(readFileSync(new URL('../../data/engineering_defaults_v0.3.json', import.meta.url)));
-const heat = { shape: 'rectangle', width: 16, depth: 16, offsetX: 0, offsetY: 0, gap: 0.3, cellSize: 1, power: 40, ...PRESS_DEFAULTS, viscosity: null, flowIndex: null, yieldStress: null };
+const heat = { shape: 'rectangle', width: 16, depth: 16, offsetX: 0, offsetY: 0, gap: 0.3, cellSize: 1, power: 40, ...PRESS_DEFAULTS, plate: 'part', viscosity: null, flowIndex: null, yieldStress: null };
 const pattern = { pattern: 'n', spacing: 5, edgeInset: 2, spiralShape: 'auto', spiralDirection: 'outside-in' };
 const defaults = { heat, pattern };
 const config = (material = 'grease', architecture = 'R75') => ({ ...fromRegistry(registry, material, architecture), mode: 'pattern' });
@@ -80,7 +81,7 @@ test('scenarios: a saved one comes back as it was, a tampered one is refused wit
   const { scenario: back, problems } = readScenario(json(x), registry, defaults, 'new');
   assert.deepEqual(problems, []);
   assert.equal(back.id, 'new');
-  for (const k of ['depositedMl', 'coveredPercent', 'squeezeOutMm', 'rise', 'pressTime', 'bondLineMm', 'gapMm', 'stalled', 'voidCount']) assert.equal(back.metrics[k], x.metrics[k], k);
+  for (const k of ['depositedMl', 'coveredPercent', 'squeezeOutMm', 'squeezeOutMaxMm', 'plate', 'rise', 'pressTime', 'bondLineMm', 'gapMm', 'stalled', 'voidCount']) assert.equal(back.metrics[k], x.metrics[k], k);
   assert.deepEqual(back.config, x.config);
   for (const key of ['voidCount', 'coveredPercent', 'depositedMl', 'cycle']) {
     const bad = json(x);
@@ -118,6 +119,7 @@ test('preferences kept in the browser fall back field by field', () => {
   assert.deepEqual(readGoals({ coverage: 90, overflow: 5 }), { ...GOAL_DEFAULTS, coverage: 90, overflow: 5 }, 'goals saved before v3.2');
   assert.deepEqual(readGoals({ coverage: EVIL, overflow: 2, rise: 1.5, pressTime: 0 }), { ...GOAL_DEFAULTS, overflow: 2, rise: 1.5 });
   assert.deepEqual(readTolerance({ dose: 0.05, gap: EVIL }), { dose: 0.05, gap: null });
+  assert.deepEqual(readTolerance({ dose: EVIL, gap: 0.03, version: TOLERANCE_VERSION }), { dose: null, gap: 0.03 });
   const o = readOptimizer({ tolerance: 0.2, nozzle: EVIL, dose: [1, EVIL], level: 3, vars: { spacing: { search: false, min: EVIL, max: 6 }, pattern: { search: true, options: ['star', EVIL] }, x: 1 } });
   assert.equal(o.tolerance, 0.2);
   assert.equal(o.level, 3);
@@ -126,4 +128,34 @@ test('preferences kept in the browser fall back field by field', () => {
   assert.deepEqual(o.vars.spacing, { search: false, min: null, max: 6 });
   assert.deepEqual(o.vars.pattern.options, ['star']);
   assert.ok(!('x' in o.vars));
+});
+
+test('settings and scenarios from before v3.3 stay with the glass plate; their one overflow value is the farthest cell', () => {
+  const x = scenario();
+  assert.equal(x.metrics.plate, 'part');
+  const old = json(x);
+  delete old.heat.plate;
+  delete old.metrics.plate;
+  delete old.metrics.squeezeOutMaxMm;
+  // The page's own default is the component plate; what was saved without the field is not.
+  assert.equal(readSettings(old, registry, defaults).heat.plate, 'glass');
+  assert.equal(readSettings({ config: x.config, heatSource: old.heat }, registry, defaults).heat.plate, 'glass');
+  assert.equal(readSettings({ config: x.config }, registry, defaults).heat.plate, 'part', 'no heat source at all: a new one');
+  const back = readScenario(old, registry, defaults, 'n').scenario;
+  assert.ok(back.heat.plate === 'glass' && back.metrics.plate === 'glass' && back.metrics.squeezeOutMaxMm === null);
+  assert.equal(back.metrics.squeezeOutMm, x.metrics.squeezeOutMm, 'the saved number itself is not changed');
+  const wrong = readSettings({ ...json(x), heat: { ...heat, plate: EVIL } }, registry, defaults);
+  assert.ok(wrong.problems.length === 1 && wrong.heat.plate === 'part');
+});
+
+test('one pair of tolerances: what someone set before v3.3 carries over, an untouched 10 % becomes automatic', () => {
+  assert.deepEqual(readTolerance(null), TOLERANCE_DEFAULTS);
+  assert.deepEqual(TOLERANCE_DEFAULTS, { dose: null, gap: null });
+  assert.deepEqual(readTolerance({ dose: 0.1, gap: null }, { tolerance: 0.1 }), { dose: null, gap: null });
+  assert.deepEqual(readTolerance({ dose: 0.1, gap: 0.04 }, { tolerance: 0.05 }), { dose: 0.05, gap: 0.04 }, 'set in the optimiser');
+  assert.deepEqual(readTolerance({ dose: 0.08, gap: null }, { tolerance: 0.05 }), { dose: 0.08, gap: null }, 'the tolerance check comes first');
+  // From v3.3 on a 10 % that was typed in is kept as such.
+  assert.deepEqual(readTolerance({ dose: 0.1, gap: null, version: TOLERANCE_VERSION }, { tolerance: 0.05 }), { dose: 0.1, gap: null });
+  assert.deepEqual(readTolerance({ dose: null, gap: null, version: TOLERANCE_VERSION }, { tolerance: 0.05 }), { dose: null, gap: null });
+  assert.deepEqual([readOptimizer({ objective: 'rise' }).objective, readOptimizer({ objective: EVIL }).objective, readOptimizer({}).tolerance], ['rise', 'material', null]);
 });

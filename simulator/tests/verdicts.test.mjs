@@ -84,5 +84,5 @@ test('the explanations use everyday words: no symbols or jargon left unexplained
   for (const word of ['標稱', '漂移', '魯棒', 'robust', '≥', '≤', 'fCov', '可行窗口']) assert.ok(!text.includes(word), `${word} is not used`);
   // Words the verdicts lean on are explained in the terms above them.
   const terms = VERDICT_TERMS.map((t) => t.term).join(' ');
-  for (const word of ['窗口', '容差', '複核', '網格']) assert.ok(terms.includes(word), `${word} is explained`);
+  for (const word of ['窗口', '公差', '複核', '網格']) assert.ok(terms.includes(word), `${word} is explained`);
 });
