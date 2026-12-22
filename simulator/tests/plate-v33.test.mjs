@@ -102,7 +102,7 @@ const scottTime = (K, n, R, F, h0, h1) => {
   return ((c / F) ** (1 / n) * (h1 ** (1 - p) - h0 ** (1 - p))) / (p - 1);
 };
 
-test('component plate against the closed form of a full disc: once it is full, the plate falls as Stefan and Scott say, plus the known bias of the steps', () => {
+test('component plate against the closed form of a full disc: once it is full, the plate falls as Stefan and Scott say', () => {
   // Newtonian check of the formula itself: t = 3πμR⁴/(4F) · (1/h1² − 1/h0²).
   near(scottTime(1000, 1, 0.006, 98, 1e-3, 5e-4), ((3 * Math.PI * 1000 * 0.006 ** 4) / (4 * 98)) * (1 / 5e-4 ** 2 - 1 / 1e-3 ** 2), 1e-12);
   const D = 14;
@@ -116,11 +116,7 @@ test('component plate against the closed form of a full disc: once it is full, t
     const frames = r.grid.frames.filter((f) => f.phase !== 'relax' && f.gap < 0.7 * 3.2 * gap);
     const [a, b] = [frames[0], frames.at(-1)];
     assert.ok(a.gap > 1.5 * gap && Math.abs(b.gap - gap) < 1e-9, `${a.gap} → ${b.gap}`);
-    // Every step takes the speed at its end, where the film is thinnest, so the press time is long by up to
-    // (e^d − 1)·p / (1 − e^(−p·d)) with p = (n + 1)/n and steps of d ≤ 0.07: 11 % for n = 1, 17 % for n = 0.4.
-    const p = (n + 1) / n;
-    const known = (Math.expm1(0.07) * p) / (1 - Math.exp(-0.07 * p));
-    near(b.t - a.t, known * scottTime(K, n, D / 2000, 2 * KGF, a.gap / 1000, gap / 1000), 0.05, `n = ${n}`);
+    near(b.t - a.t, scottTime(K, n, D / 2000, 2 * KGF, a.gap / 1000, gap / 1000), 0.05, `n = ${n}`);
     // All that does not fit under the disc is the fillet around it, the same everywhere.
     const area = ((2.2 * required) / (Math.PI * D)) * 1000;
     near(r.summary.squeezeOutMm, filletReach(area, gap), 0.05, 'reach');

@@ -235,7 +235,9 @@ export function squeezeRaster(raster, settings) {
   const kappaOf = (h, dt) => cn * h ** (2 + 1 / nIndex) * K ** (-1 / nIndex) * dt * cellSize ** (1 - 1 / nIndex);
   const dtOf = (h, kappa) => kappa / kappaOf(h, 1);
   // A unit solve's pressures scale as κ^-n (κ^-1 when Newtonian), so the load fixes κ in closed form.
-  const kappaForLoad = (unit, F) => (unit / F) ** (1 / nIndex);
+  // At the first touch cells that count as filled but still have a little room can take more than the full ones give:
+  // a load of zero or just below, which is no resistance yet (the plate keeps its approach speed).
+  const kappaForLoad = (unit, F) => (unit > 0 ? (unit / F) ** (1 / nIndex) : 0);
   const force = settings.force;
   const tauY = settings.yieldStress || 0;
   const settle = Math.max(0, settings.settleTime ?? PRESS_DEFAULTS.settleTime);
@@ -1029,6 +1031,25 @@ export function squeezeRaster(raster, settings) {
   let coarse = false;
   let stalled = null; // 'yield': the force cannot push the paste further; 'time': the hold time ran out
   let peakForce = 0;
+  // Time of a step (v3.3.1). Its solve gives the plate speed at the step's final thickness, but with the film as it
+  // was at the step's start. That alone is slow by the thinning (11 % on a full disc, 0.07 steps, n = 1) and fast by
+  // the film that spreads meanwhile (up to 8 % under a glass plate). The speed at the start follows from it for an
+  // unchanged film, v ∝ h^((2n+1)/n) times what the yield part leaves of the force; the speed at the end, with the
+  // film of the end, is known once the next step is solved. Until then the film is taken to spread as in the last step.
+  const between = (from, to, vFrom, vTo) => {
+    // Plate travel with a power law between the two speeds, never above the approach speed.
+    if (vFrom >= vmax && vTo >= vmax) return (from - to) / vmax;
+    const e = Math.log(vFrom / vTo) / Math.log(from / to);
+    const knee = from * (vmax / vFrom) ** (1 / e); // where the force-limited speed crosses the approach speed
+    const a = vFrom > vmax ? knee : from;
+    const b = vTo > vmax ? knee : to;
+    const x = Math.log(a / b);
+    const q = e - 1;
+    return (from - a + b - to) / vmax + (a / Math.min(vmax, vFrom * (a / from) ** e)) * (Math.abs(q * x) < 1e-9 ? x : Math.expm1(q * x) / q);
+  };
+  const GROW_MAX = (3 * (nIndex + 3)) / (2 * nIndex); // three times a free disc's R^(n+3) with R² ∝ 1/h
+  const SLOW_MAX = 2;
+  let last = null; // the last step: its time stays open until the next solve
   while (hCur > gap * (1 + 1e-12)) {
     if (Number.isFinite(holdLimit) && time >= holdLimit * (1 - 1e-9)) {
       stalled = 'time';
@@ -1070,6 +1091,7 @@ export function squeezeRaster(raster, settings) {
     const sys = build(cap, act);
     if (!crushed && (sys.m === 0 || sys.excess <= 1e-12 * cap)) {
       if (Number.isFinite(vmax) && sys.m) time += (hCur - h) / vmax;
+      last = null;
       hCur = h; // the plate has not reached any material yet
       continue;
     }
@@ -1114,15 +1136,34 @@ export function squeezeRaster(raster, settings) {
       substeps++;
       continue;
     }
-    const dt = dtOf(h, kappaTime || kappa);
+    const speed = (hCur - h) / dtOf(h, kappaTime || kappa);
+    const held = speed >= vmax * (1 - 1e-9);
+    const step = Math.log(hCur / h);
+    const yieldEases = Fy > 0 && !held ? ((force - (Fy * h) / hCur) / Fv) ** (1 / nIndex) : 1;
+    const vStart = speed * (hCur / h) ** (2 + 1 / nIndex) * yieldEases;
+    // What the film's change took off the speed in the last step (log). Near a stall, with a sealed bubble carrying
+    // the load, it jumps by orders of magnitude for other reasons: kept to a factor e² per step.
+    const slowed = last && !last.held && !held ? Math.log(last.speed / vStart) : 0;
+    const due = last ? between(last.from, hCur, last.vStart, last.speed * Math.exp(-Math.max(-SLOW_MAX, Math.min(SLOW_MAX, slowed)))) - last.dt : 0;
+    const grow = last ? Math.max(-GROW_MAX, Math.min(GROW_MAX, slowed / last.step)) : 0;
+    const dt = held ? (hCur - h) / vmax : between(hCur, h, vStart, speed * Math.exp(-grow * step));
     // A step without a finite duration would end the press at once as if a hold time had run out.
-    if (!Number.isFinite(dt) || dt < 0) throw new Error('壓合計算的時間步長不是有限值；請回報這組設定');
-    // Do not run past the hold time by more than 2 %: retry a shorter step that ends about there.
-    if (!coarse && time + dt > holdLimit * 1.02 && dln > 2e-4) {
+    if (!Number.isFinite(dt + due) || dt < 0) throw new Error('壓合計算的時間步長不是有限值；請回報這組設定');
+    // Do not run past the hold time by more than 2 %: retry a shorter step that ends about there. The plate stays
+    // where it is when the last step, now that its time is known, already used up the hold, or when even the
+    // smallest step outlasts it (near a stall).
+    const used = time + due >= holdLimit;
+    if (used || time + due + dt > holdLimit * 1.02) {
       restoreAir(saved);
-      dln = Math.max(2e-4, dln * Math.max(0.05, Math.min(0.9, (0.9 * (holdLimit - time)) / dt)));
-      substeps++;
-      continue;
+      if (!used && dln > 2e-4) {
+        dln = Math.max(2e-4, dln * Math.max(0.05, Math.min(0.9, (0.9 * (holdLimit - time - due)) / dt)));
+        substeps++;
+        continue;
+      }
+      if (last) for (let k = last.frame; k < frames.length; k++) frames[k].t = Math.min(holdLimit, frames[k].t + due);
+      time = holdLimit;
+      stalled = 'time';
+      break;
     }
     volume.set(t.trial);
     const scale = act.length ? 1 : kappa ** nIndex;
@@ -1131,8 +1172,10 @@ export function squeezeRaster(raster, settings) {
     // Force the press actually applies: the film's viscous load (below the set force while the approach-speed
     // cap holds the plate back) plus the yield part.
     peakForce = Math.max(peakForce, Fy + applied);
-    time += dt;
+    if (last) for (let k = last.frame; k < frames.length; k++) frames[k].t += due;
+    time += due + dt;
     dtLast = dt;
+    last = { from: hCur, vStart, speed, held, step, dt, frame: frames.length };
     kappaPrev = kappaTime || kappa;
     excessPrev = sys.excess;
     hCur = h;
