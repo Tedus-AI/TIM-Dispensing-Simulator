@@ -23,6 +23,9 @@ import { PLATES, WITHIN, sourceEdge, nearestEdge, filletAlong, filletHeight, con
  * Power-law film (v2.0) with a Bingham yield stress (v2.2): the paste can only flow where the pressure gradient
  * exceeds 2τy/h, so a press force spread over the film cannot drive it below the plastic-limit gap where the
  * film carries the whole force at that gradient (F = 2τy/h · ∫ distance-to-front dA); the plate stops there.
+ * Air sealed in by the glue can carry much of the force (v3.3.2; a picture frame with 10 kgf: over half). The plate then
+ * waits for the air to work its way out through the thinnest film, one cell wide here: the place is the weak spot of
+ * the bead, the moment is only a rough figure.
  * While it flows, the yield part is added to the viscous pressures (additive Herschel–Bulkley lubrication
  * approximation). The yield stress also holds pockets after seating. Not a validated rheology or fingering
  * solution.
@@ -49,6 +52,14 @@ const CG_TOL = 5e-5; // per-cell volume residual / cell volume; 20× below DRY s
 const FRONT = 0.8; // target front overshoot per plate step (cells)
 const PICARD = 30; // power-law face-factor iterations at most per solve
 const PICARD_TOL = 1e-2; // relative pressure change that ends them (press time within 0.5 % of 2e-3)
+// With sealed air (v3.3.2) a plate step may move the air by about this much: DRAIN of a cell into the film, PUSH of
+// a cell of film into the air, SWING of a pocket's volume, and the plate speed by e^JUMP. Twice that is retried.
+const AIR_STEP = { drain: 0.3, push: 0.5, swing: 0.2, jump: 0.5 };
+const AIR_SHARE = 0.1; // of the press force on sealed air from which these limits apply in full
+export const AIR_HOLDS = 0.25; // part of the press force from which sealed air counts as holding the plate up
+const SEAL_STEP = 0.01; // ln h: how closely the thickness at which a large pocket closes is found (sets its gas)
+const AIR_LOAD = 0.02; // relative accuracy of the force carried by film and sealed air together
+const AIR_FLOOR = 1e-5; // smallest such step (ln h): one cell of a large pocket's wall is a few 1e-4 of its area
 
 // The deposited nozzle footprint extends slightly past either end of the path.
 function pathPoint(path, s) {
@@ -806,10 +817,10 @@ export function squeezeRaster(raster, settings) {
   // Solve with film conductance κ (kappaOf; h³Δt/12μ when Newtonian, mm³/Pa); pocket nodes use Newton on
   // pV = const. With κ = 1 and no pockets the unknowns are in volume units ("unit" solve) and scale with κ^-n.
   // A power-law film also iterates its face factors until the pressures settle.
-  function solve(sys, kappa, guessScale = 1, tight = false) {
+  function solve(sys, kappa, guessScale = 1, tight = false, from = null) {
     const { m, size, nb, w, rhsVol, activePockets: act, pface } = sys;
     const x = new Float64Array(size);
-    for (let k = 0; k < m; k++) x[k] = warm[sys.cells[k]] * guessScale;
+    for (let k = 0; k < m; k++) x[k] = (from ? from[k] : warm[sys.cells[k]]) * guessScale;
     const B = act.length;
     const V0 = act.map((b) => b.air);
     // A pocket's gas carries the whole film pressure at its wall: the viscous part solved here plus, with a yield
@@ -943,11 +954,50 @@ export function squeezeRaster(raster, settings) {
     sys.activePockets.forEach((b, k) => (s += Math.max(0, sol.q[k] + sol.hold[k]) * b.cells));
     return s * area * 1e-6;
   }
+  /** Force (N) that pockets carry for good: their yield-stress hold (at plate height h when it is not known yet). */
+  const airHold = (list, h = 0) => {
+    if (h) holdPressures(h);
+    return list.reduce((a, b) => a + (Number.isFinite(b.hold) ? b.hold : 0) * b.cells, 0) * area * 1e-6;
+  };
   const unitLoad = (sys, sol) => {
     let s = 0;
     for (let k = 0; k < sys.m; k++) s += sol.x[k];
     return s * area * 1e-6;
   };
+
+  // κ at which film and sealed air together carry the force F (N), not below `least` (the approach speed). The air's
+  // share depends on where its wall stands and not on κ^-n, so the load is solved for: secant steps in ln κ inside a
+  // bracket (the load only falls as κ grows). v2.2 to v3.3.1 accepted a load within 35 % of F and scaled the time by
+  // κ^-n; where a large pocket held the plate, each step's time could be off by 2× and the film moved too far.
+  let slope = -nIndex; // d ln load / d ln κ, from the last solves
+  function carry(sys, kappa0, least, F) {
+    const floor = least > 0 ? Math.log(least) : -Infinity;
+    let low = -Infinity;
+    let high = Infinity;
+    let at = Math.log(kappa0);
+    let prev = null;
+    let sol = null;
+    let off = 0; // ln(load / F)
+    for (let q = 0; q < 12; q++) {
+      sol = solve(sys, Math.exp(at), prev ? Math.exp(nIndex * (prev.at - at)) : 1, false, prev && prev.x);
+      off = Math.log(Math.max(1e-12, load(sys, sol) / F));
+      if (prev && Math.abs(at - prev.at) > 1e-6) slope = Math.max(-1.5 * nIndex, Math.min(-0.02, (off - prev.off) / (at - prev.at)));
+      if (off < 0 && at <= floor + 1e-9) break; // the approach speed holds the plate back, not the force
+      if (Math.abs(off) < AIR_LOAD && Math.abs(off / slope) < 0.1) break;
+      if (off > 0) low = at;
+      else high = at;
+      if (high - low < 1e-4) break;
+      prev = { at, off, x: sol.x };
+      let to = at - Math.max(-3, Math.min(3, off / slope));
+      if (!(to > low && to < high)) to = (low + high) / 2;
+      at = Math.max(floor, to);
+    }
+    const kappa = Math.exp(at);
+    const held = off < 0 && at <= floor + 1e-9;
+    // The little that is left of the load goes into the duration.
+    const kappaTime = held ? kappa : Math.max(least, kappa * Math.exp(Math.max(-0.1, Math.min(0.1, -off / slope))));
+    return { sol, kappa, kappaTime, applied: held ? F * Math.exp(off) : F };
+  }
 
   // Rejected steps must leave the air bookkeeping untouched.
   const saveAir = () => ({
@@ -1006,6 +1056,42 @@ export function squeezeRaster(raster, settings) {
     });
   };
 
+  // The plate stands still at h while pockets above their yield-stress hold push the film away, for `limit` seconds
+  // at most. `after` runs on every accepted step; it ends the rest when it returns true. Returns whether the pockets
+  // came to rest.
+  let restSteps = 0;
+  function rest(h, first, limit, after) {
+    const cap = h * area;
+    let dt = first;
+    let spent = 0;
+    for (let iter = 0; iter < 800; iter++) {
+      holdPressures(h);
+      const act = [...pockets.values()].filter((b) => gauge(b) - b.hold > HELD);
+      if (!act.length) break;
+      if (spent >= limit * (1 - 1e-9)) return false;
+      const step = Math.min(dt, limit - spent);
+      const sys = build(cap, act);
+      if (sys.m === 0) break;
+      const sol = solve(sys, kappaOf(h, step));
+      const t = trialVolumes(sys, sol);
+      if ((t.negative || t.drain > 0.6 || t.swing > 0.3) && dt > 1e-6) {
+        dt *= 0.5;
+        continue;
+      }
+      volume.set(t.trial);
+      for (let q = 0; q < sys.m; q++) warm[sys.cells[q]] = sol.x[q];
+      act.forEach((b, q) => (b.q = sol.q[q]));
+      spent += step;
+      time += step;
+      restSteps++;
+      classify(cap, h);
+      if (after(spent)) break;
+      if (t.swing < 0.05 && t.drain < 0.15) dt *= 2;
+      else if (t.swing < 0.12) dt *= 1.3;
+    }
+    return true;
+  }
+
   // ── phase 1: constant force press from the crest down to the spacer gap ──
   // The plate step adapts so the film front advances about one cell per step (one pressure solve moves
   // material only into the neighbouring cells); a step that crushes a pocket or drains a cell is retried
@@ -1031,6 +1117,8 @@ export function squeezeRaster(raster, settings) {
   let coarse = false;
   let stalled = null; // 'yield': the force cannot push the paste further; 'time': the hold time ran out
   let peakForce = 0;
+  let peakAir = 0; // largest part of the force that sealed air carried
+  let airTime = 0; // s with more than AIR_HOLDS of the force on it
   // Time of a step (v3.3.1). Its solve gives the plate speed at the step's final thickness, but with the film as it
   // was at the step's start. That alone is slow by the thinning (11 % on a full disc, 0.07 steps, n = 1) and fast by
   // the film that spreads meanwhile (up to 8 % under a glass plate). The speed at the start follows from it for an
@@ -1088,11 +1176,42 @@ export function squeezeRaster(raster, settings) {
     const Fv = force - Fy;
     const act = mode === 'compressible' ? [...pockets.values()] : [];
     if (act.length && tauY > 0) holdPressures(h);
+    // Sealed air held by the yield stress carries its part for good (v3.3.2). Where film and air together hold the
+    // plate (to within the accuracy of the load), the plate waits: the air above its hold goes on pushing the film
+    // away, and either breaks out, after which the plate moves on, or comes to rest, and the plate has stopped.
+    if (!crushed && act.length && Fy + airHold(act) >= force * (1 - AIR_LOAD)) {
+      restoreAir(saved);
+      if (dln > 1e-3) {
+        dln *= 0.5;
+        substeps++;
+        continue;
+      }
+      let broke = false;
+      const before = time;
+      if (last) last = null;
+      rest(hCur, Math.max(dtLast, 1e-3), holdLimit - time, () => (broke = yieldLoad(hCur) + airHold([...pockets.values()], hCur) < force * (1 - 2 * AIR_LOAD)));
+      steps += restSteps;
+      restSteps = 0;
+      if (broke && !coarse) {
+        dtLast = Math.max(dtLast, time - before);
+        dln = 0.01;
+        continue;
+      }
+      stalled = time >= holdLimit * (1 - 1e-9) ? 'time' : 'yield';
+      break;
+    }
     const sys = build(cap, act);
     if (!crushed && (sys.m === 0 || sys.excess <= 1e-12 * cap)) {
       if (Number.isFinite(vmax) && sys.m) time += (hCur - h) / vmax;
       last = null;
       hCur = h; // the plate has not reached any material yet
+      continue;
+    }
+    // The gas of a pocket is the air under the plate when its ring closes: a large one is not closed a whole step late.
+    if (!coarse && dln > SEAL_STEP && act.some((b) => b.id >= saved.nextId && b.sealGap === h && b.cells > 0.05 * sys.m)) {
+      restoreAir(saved);
+      dln = Math.max(SEAL_STEP, dln * 0.35);
+      substeps++;
       continue;
     }
     let sol = null;
@@ -1112,35 +1231,41 @@ export function squeezeRaster(raster, settings) {
         applied = unitLoad(sys, sol) / kappa ** nIndex;
       } else {
         kappa = Math.max(kappaSpeed, guess || Math.max(1e-30, kappaForLoad(unitLoad(sys, solve(build(cap, []), 1, 0)), Fv)));
-        let ratio = 1;
-        for (let r = 0; r < 3; r++) {
-          sol = solve(sys, kappa);
-          ratio = load(sys, sol) / Fv;
-          if (!(ratio > 0) || Math.abs(ratio - 1) < 0.35 || (ratio < 1 && kappa <= kappaSpeed * (1 + 1e-9))) break;
-          kappa = Math.max(kappaSpeed, kappa * Math.min(20, Math.max(0.05, ratio)) ** (1 / nIndex));
-        }
-        applied = ratio * Fv;
-        // The step accepts a load within 35 % of the force (the material moved is set by the plate step). Its
-        // duration is not: pressures scale as κ^-n, so the film carries exactly the force at κ·ratio^(1/n)
-        // (v2.2; before, the step time could be off by (1.35)^(1/n), about 2× for n = 0.4).
-        const speedHeld = kappa <= kappaSpeed * (1 + 1e-9) && ratio < 1;
-        kappaTime = ratio > 0 && Number.isFinite(ratio) && !speedHeld ? Math.max(kappaSpeed, kappa * ratio ** (1 / nIndex)) : kappa;
-        if (speedHeld) applied = Math.min(applied, Fv);
-        else applied = Fv;
+        ({ sol, kappa, kappaTime, applied } = carry(sys, kappa, kappaSpeed, Fv));
       }
       t = trialVolumes(sys, sol);
-    }
-    if (!coarse && (crushed || t.negative || t.drain > 0.9 || t.swing > 0.6) && dln > 2e-4) {
-      restoreAir(saved);
-      dln *= 0.5;
-      substeps++;
-      continue;
     }
     const speed = (hCur - h) / dtOf(h, kappaTime || kappa);
     const held = speed >= vmax * (1 - 1e-9);
     const step = Math.log(hCur / h);
+    // Sealed air (v3.3.2): the step follows what the air does. It can stop the plate and go on eating its way out
+    // through the thinnest film, a cell at a time; steps of plate travel alone jumped over that.
+    // Bubbles too small to hold the plate only need the wider limits used before.
+    const sealed = act.length > 0;
+    let strain = 0;
+    let share = 0; // part of the force that the sealed air carries
+    if (sealed && !crushed) {
+      act.forEach((b, q) => (share += (Math.max(0, sol.q[q] + sol.hold[q]) * b.cells * area * 1e-6) / force));
+      const jump = last && last.sealed && !last.held ? Math.abs(Math.log(speed / last.speed)) : 0;
+      strain = Math.max(t.drain / AIR_STEP.drain, t.front / AIR_STEP.push, t.swing / AIR_STEP.swing, jump / AIR_STEP.jump) / (share < AIR_SHARE ? 1.5 : 1);
+    }
+    const smallest = share >= AIR_SHARE ? AIR_FLOOR : 2e-4;
+    if (!coarse && (crushed || t.negative || (sealed ? strain > 2 : t.drain > 0.9)) && dln > smallest) {
+      restoreAir(saved);
+      dln = Math.max(smallest, dln * (strain > 2 ? Math.max(0.2, 0.9 / strain) : 0.5));
+      substeps++;
+      continue;
+    }
     const yieldEases = Fy > 0 && !held ? ((force - (Fy * h) / hCur) / Fv) ** (1 / nIndex) : 1;
-    const vStart = speed * (hCur / h) ** (2 + 1 / nIndex) * yieldEases;
+    // Sealed air carried less at the step's start, when it was less compressed (v3.3.2). `viscous` is the part of the
+    // load that follows the speed; the rest goes with the pressure of the air.
+    let airEases = 1;
+    if (share > 0 && !held) {
+      const viscous = Math.min(1, -slope / nIndex);
+      const before = saved.pockets.reduce((a, b) => a + Math.max(0, b.p) * b.cells, 0) * area * 1e-6;
+      airEases = Math.max(1, (1 - (1 - viscous) * Math.min(1, before / (share * force))) / viscous) ** (1 / nIndex);
+    }
+    const vStart = speed * (hCur / h) ** (2 + 1 / nIndex) * yieldEases * airEases;
     // What the film's change took off the speed in the last step (log). Near a stall, with a sealed bubble carrying
     // the load, it jumps by orders of magnitude for other reasons: kept to a factor e² per step.
     const slowed = last && !last.held && !held ? Math.log(last.speed / vStart) : 0;
@@ -1172,16 +1297,20 @@ export function squeezeRaster(raster, settings) {
     // Force the press actually applies: the film's viscous load (below the set force while the approach-speed
     // cap holds the plate back) plus the yield part.
     peakForce = Math.max(peakForce, Fy + applied);
+    peakAir = Math.max(peakAir, share);
+    if (share > AIR_HOLDS) airTime += dt;
     if (last) for (let k = last.frame; k < frames.length; k++) frames[k].t += due;
     time += due + dt;
     dtLast = dt;
-    last = { from: hCur, vStart, speed, held, step, dt, frame: frames.length };
+    last = { from: hCur, vStart, speed, held, step, dt, frame: frames.length, sealed };
     kappaPrev = kappaTime || kappa;
     excessPrev = sys.excess;
     hCur = h;
     steps++;
     classify(cap, h, true);
     if (coarse) dln = DLN_MAX;
+    else if (sealed && pockets.size) dln = Math.max(smallest, Math.min(DLN_MAX, step * Math.max(0.3, Math.min(1.5, 0.9 / Math.max(strain, 0.01)))));
+    else if (sealed) dln = Math.min(DLN_MAX, Math.max(step, 0.01)); // the air is out: back to the film's own steps
     else if (t.front > FRONT || t.swing > 0.3) dln = Math.max(2e-4, dln * 0.6);
     else if (t.front < FRONT * 0.4 && t.swing < 0.15) dln = Math.min(DLN_MAX, dln * 1.25);
     while (target < targets.length && hCur <= targets[target] * (1 + 1e-9)) {
@@ -1207,39 +1336,16 @@ export function squeezeRaster(raster, settings) {
   let settled = true;
   if (mode === 'compressible' && settle > 0 && pockets.size) {
     phase = 'relax';
-    let dt = Math.min(Math.max(dtLast, 1e-3), settle / 20);
     const marks = Array.from({ length: Math.max(0, relaxFrames - 1) }, (_, k) => settle * 0.002 * 500 ** (k / Math.max(1, relaxFrames - 2)));
     let mark = 0;
-    for (let iter = 0; iter < 800; iter++) {
-      holdPressures(hEnd);
-      const act = [...pockets.values()].filter((b) => gauge(b) - b.hold > HELD);
-      if (!act.length) break;
-      if (relaxTime >= settle * (1 - 1e-9)) {
-        settled = false;
-        break;
-      }
-      const step = Math.min(dt, settle - relaxTime);
-      const sys = build(cap, act);
-      if (sys.m === 0) break;
-      const sol = solve(sys, kappaOf(hEnd, step));
-      const t = trialVolumes(sys, sol);
-      if ((t.negative || t.drain > 0.6 || t.swing > 0.3) && dt > 1e-6) {
-        dt *= 0.5;
-        continue;
-      }
-      volume.set(t.trial);
-      for (let q = 0; q < sys.m; q++) warm[sys.cells[q]] = sol.x[q];
-      act.forEach((b, q) => (b.q = sol.q[q]));
-      relaxTime += step;
-      time += step;
-      classify(cap, hEnd);
+    settled = rest(hEnd, Math.min(Math.max(dtLast, 1e-3), settle / 20), settle, (spent) => {
+      relaxTime = spent;
       while (mark < marks.length && relaxTime >= marks[mark]) {
         snapshot(hEnd, cap);
         mark++;
       }
-      if (t.swing < 0.05 && t.drain < 0.15) dt *= 2;
-      else if (t.swing < 0.12) dt *= 1.3;
-    }
+      return false;
+    });
   }
   // Final material overshoot: a few rounds with every pocket held in place (no time accounting).
   // Material sealed in by held pockets cannot move; stop once a round no longer reduces the total.
@@ -1279,6 +1385,8 @@ export function squeezeRaster(raster, settings) {
       stalled,
       finalGap: hEnd,
       peakForceN: peakForce,
+      airShare: peakAir,
+      airTime,
       yieldLoadN: tauY > 0 ? yieldLoad(hEnd) : 0,
       relaxTime,
       settled,
@@ -1292,6 +1400,7 @@ export function squeezeRaster(raster, settings) {
   };
 }
 
+const spanText = (t) => (t < 10 ? `${t.toFixed(1)} s` : t < 600 ? `${t.toFixed(0)} s` : t < 7200 ? `${(t / 60).toFixed(0)} 分鐘` : `${(t / 3600).toFixed(1)} 小時`);
 const FILLET_NOTE = 1; // mm: a fillet lower than this stays on the side of nearly every component
 
 export function estimateCompression(run, options) {
@@ -1621,6 +1730,9 @@ export function estimateCompression(run, options) {
     settled: sq.press.settled,
     seatPressureKPa: sq.press.seatPressureKPa,
     peakBubbleKPa: sq.press.peakBubbleKPa,
+    airShare: sq.press.airShare, // largest part of the press force that sealed air carried
+    airTime: sq.press.airTime, // s for which that was more than AIR_HOLDS
+    airHeld: sq.press.airShare >= AIR_HOLDS,
     sealed: sq.press.sealed,
     vented: sq.press.vented,
     collapsed: sq.press.collapsed,
@@ -1656,7 +1768,15 @@ export function estimateCompression(run, options) {
     flag(`元件邊緣的膠條最高約 ${fillet.toFixed(1)} mm（從工件面算起）：元件側面比這矮時，膠會爬到元件上面。請和元件高度比對。`);
   if (sq.press.coarse)
     warnings.push('壓合步數超過上限，後段改以粗步長完成；覆蓋與夾氣仍有效，但壓合時間與壓合中的氣壓精度下降。');
-  if (sq.press.stalled === 'yield')
+  if (press.airHeld)
+    flag(
+      `膠圍住一大片空氣，壓合中最多撐住 ${Math.round(press.airShare * 100)}% 的壓合力${press.airTime >= 0.1 ? `（約 ${spanText(press.airTime)}）` : ''}：壓板要等空氣從膠最薄處（通常是起點與終點的接縫）衝出去才會繼續下降。衝破的時刻對膠量、接縫和網格的微小差異很敏感，壓合時間只能看數量級，覆蓋率約有 ±4 個百分點的變動。改用米字形可以避免封住大片空氣。`,
+    );
+  if (sq.press.stalled === 'yield' && press.airHeld)
+    flag(
+      `以 ${o.pressKgf} kgf 壓不到墊片：膠層停在約 ${bondLine.toFixed(3)} mm（目標 ${o.gap} mm）。膠的降伏應力 ${yieldStress} Pa（AI 初估）讓封住的空氣推不開膠牆，空氣和膠一起撐住了壓合力。熱阻以這個膠層厚度計算。`,
+    );
+  else if (sq.press.stalled === 'yield')
     flag(
       `以 ${o.pressKgf} kgf 壓不到墊片：膠層停在約 ${bondLine.toFixed(3)} mm（目標 ${o.gap} mm）。降伏應力 ${yieldStress} Pa 時，膠層越薄、攤得越大，要推動它所需的力越大（平板塑性極限 F ≈ 2τy/h × ∫ 到膠緣距離 dA），到這裡已等於壓合力。熱阻以這個膠層厚度計算；要壓到墊片需要更大的力。降伏應力為 AI 初估，請以透明板實測停住的厚度回推。`,
     );
@@ -1665,13 +1785,11 @@ export function estimateCompression(run, options) {
       `保壓 ${o.holdTime} s 時膠層還在 ${bondLine.toFixed(3)} mm（目標 ${o.gap} mm），壓合停在這裡：覆蓋、夾氣與熱阻都以這個厚度計算。實際持續施力時膠層會繼續變薄。`,
     );
   if (!sq.press.stalled && sq.press.time > 120) {
-    const t = sq.press.time;
-    const span = t < 600 ? `${t.toFixed(0)} s` : t < 7200 ? `${(t / 60).toFixed(0)} 分鐘` : `${(t / 3600).toFixed(1)} 小時`;
     flag(
-      `以 ${o.pressKgf} kgf 壓到墊片約需 ${span}：越接近墊片膠層越薄、膠流越慢，剪切變稀的膏體在低剪切率下黏度很高，最後一段最花時間。實際組裝時間內膠層可能停在比墊片厚的地方（熱阻變高）；要更薄需要更大的力或更長的保壓。壓合中的氣泡壓縮與最後的覆蓋仍以壓到墊片計算。`,
+      `以 ${o.pressKgf} kgf 壓到墊片約需 ${spanText(sq.press.time)}：越接近墊片膠層越薄、膠流越慢，剪切變稀的膏體在低剪切率下黏度很高，最後一段最花時間。實際組裝時間內膠層可能停在比墊片厚的地方（熱阻變高）；要更薄需要更大的力或更長的保壓。壓合中的氣泡壓縮與最後的覆蓋仍以壓到墊片計算。`,
     );
   }
-  if (o.airMode === 'compressible' && sq.press.sealed > 0)
+  if (o.airMode === 'compressible' && sq.press.sealed > 0 && !press.airHeld)
     warnings.push('氣泡在膠牆變薄處排出（吹破）的位置與時機受網格影響（指狀穿透未完整解析）；比較圖樣請使用相同網格，建議 ≤ 0.5 mm。');
   if (unresolved > 1e-9) warnings.push('部分膠量被夾氣區完全包圍而無法再推出，已保留在原位；局部膜厚可能高於間隙。');
   if (cellSize > o.cellSize * 1.001)

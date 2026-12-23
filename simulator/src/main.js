@@ -626,7 +626,7 @@ function renderPath() {
     const patternNote =
       p.pattern === 'star'
         ? '米字形：從中心往四角與四邊中點各畫一條、再回到中心（每條走兩次，尖端會停一下），整條一筆完成。膠從中心往外推、空氣往外排，四角也有膠。邊界內縮只限制針尖中心，膠會再向外擴。'
-        : '邊界內縮只限制針尖中心，膠會再向外擴。Laird／Parker 指南提醒蛇形、螺旋、外框較易夾氣。';
+        : '邊界內縮只限制針尖中心，膠會再向外擴。Laird／Parker 指南提醒蛇形、螺旋、外框較易夾氣；外框會封住中間一大片空氣，壓板要等空氣衝破膠圈才壓得下去。';
     body += `<p class="note inline-note">路徑長 ${fmt(S.run?.pathLength, 1)} mm${S.run?.motion?.corners ? ` · ${S.run.motion.corners} 個減速轉角（最低 ${fmt(S.run.motion.slowestCorner, 1)} mm/s）` : ''}${tip(patternNote)}</p>`;
   } else if (c.mode === 'line') {
     body += `<div class="pair">${num({ bind: 'c.lineLength', label: '路徑長度', value: c.lineLength, unit: 'mm', min: 1, max: 250, tag: 'ai' })}${num({ bind: 'c.offsetX', label: '中心 X', value: c.offsetX, unit: 'mm', min: -500, max: 500 })}</div>${num({ bind: 'c.offsetY', label: '中心 Y', value: c.offsetY, unit: 'mm', min: -500, max: 500 })}`;
@@ -1166,8 +1166,8 @@ function pressKpis(pr) {
     ? kpi('靜置回脹', fmt(pr.relaxTime, pr.relaxTime < 10 ? 1 : 0), 's', pr.volumeRatio != null ? `剩餘氣泡 = 1 atm 體積 ${fmt(pr.volumeRatio * 100, 0)}%${pr.settled ? '' : ' · 仍在回脹'}` : '無剩餘氣泡', pr.settled ? '' : 'warn')
     : kpi('靜置回脹', '—', '', '此模式不計');
   const stop = pr.stalled
-    ? kpi(pr.stalled === 'yield' ? '壓不到墊片' : '保壓結束', fmt(pr.finalGapMm, 3), 'mm', `${pr.stalled === 'yield' ? `降伏應力撐住 ${fmt(pr.forceKgf, 1)} kgf` : `${fmt(pr.pressTime, 0)} s 時的膠層厚度`} · 熱阻以此計算`, 'warn')
-    : kpi('壓到墊片', fmt(pr.pressTime, pr.pressTime < 10 ? 1 : 0), 's', `最大 ${fmt(pr.peakForceKgf ?? pr.forceKgf, 1)} / ${fmt(pr.forceKgf, 1)} kgf · 座落 ${fmt(pr.seatPressureKPa, 0)} kPa`);
+    ? kpi(pr.stalled === 'yield' ? '壓不到墊片' : '保壓結束', fmt(pr.finalGapMm, 3), 'mm', `${pr.stalled === 'yield' ? `${pr.airHeld ? '封住的空氣與降伏應力' : '降伏應力'}撐住 ${fmt(pr.forceKgf, 1)} kgf` : `${fmt(pr.pressTime, 0)} s 時的膠層厚度`} · 熱阻以此計算`, 'warn')
+    : kpi('壓到墊片', `${pr.airHeld ? '約 ' : ''}${fmt(pr.pressTime, pr.pressTime < 10 ? 1 : 0)}`, 's', pr.airHeld ? `只看數量級：封住的空氣最多撐住 ${fmt(pr.airShare * 100, 0)}% 的力，衝破後才壓得下去` : `最大 ${fmt(pr.peakForceKgf ?? pr.forceKgf, 1)} / ${fmt(pr.forceKgf, 1)} kgf · 座落 ${fmt(pr.seatPressureKPa, 0)} kPa`, pr.airHeld ? 'warn' : '');
   return `<div class="kpis three">
     ${stop}
     ${bubbles}
@@ -2942,7 +2942,7 @@ $('#help-body').innerHTML = `
   <li><b>用透明板校正壓合（v3.0）</b>：壓合頁的「用透明板實測校正壓合」。點一顆膠、秤重、用已知的力壓一段時間、量攤開的直徑，就能反推壓合用的稠度 K 或降伏應力，壓合時間與「壓不壓得到墊片」才有依據。</li>
   <li><b>需要注意／模型界線（v3.0）</b>：結果卡把需要調整設定的項目（埋針、膠條被拉細、壓不到墊片、熱源內夾氣…）列在「需要注意」，模型沒算到的部分收在「模型界線與說明」。</li>
   <li><b>報告（v3.0）</b>：結果卡最下方「報告」匯出一頁 HTML（設定、結果、壓合、公差檢查與 3D 畫面），用瀏覽器開啟後可列印成 PDF。</li>
-  <li><b>模擬壓合</b>：結果卡的「模擬壓合」顯示元件（或透明板）以定力壓到墊片、膠膜擴散、溢出的膠、氣泡壓縮／遷移／排出與靜置後回脹；可切換「前緣時序」著色。</li>
+  <li><b>模擬壓合</b>：結果卡的「模擬壓合」顯示元件（或透明板）以定力壓到墊片、膠膜擴散、溢出的膠、氣泡壓縮／遷移／排出與靜置後回脹；可切換「前緣時序」著色。封住大片空氣時（例如外框），空氣會撐住壓板，壓合時間前面加「約」，只能看數量級。</li>
   <li><b>上方工具列</b>：「自動最佳化」搜尋在膠量與間隙公差內都達標、膠量最少（或溫升最低，可選）的設定；搜尋後才改目標、公差、排序或週期上限時，結果會照新的條件重新判定並標示「需重新搜尋」的列；膠量相差 3% 以內時，最差溢膠離上限的距離在計算誤差之內的標「邊緣達標」、排在後面，其餘選膠條較好、週期較短、壓力有調整餘裕的。「情境比較」一次比較所有存下的情境。</li>
   <li><b>搜尋變數</b>：自動最佳化的「搜尋變數」表裡，每個變數都可選「固定（用目前設定）」或「搜尋」——圖樣種類（蛇形、螺旋、米字形、N 形、外框、單點、中心線，可勾選）、路徑間距、邊界內縮、螺旋起點（外向內／中心向外）、移動速度；範圍留空為自動，也可自己輸入。膠量一定搜尋。表下方顯示總組合數；每種圖樣的最佳組都會找膠量窗口並複核，方便比較。</li>
   <li><b>針嘴與速度自動選</b>：針嘴選「自動」、速度選「搜尋」時，每組幾何先算好要用哪支針嘴、多快：在壓力（轉速）範圍內鋪得出整個膠量範圍、膠條最接近針嘴大小、週期不超過週期上限（未設定時以 30 s 為參考）。壓合結果主要由圖樣決定、幾乎不受速度與針嘴影響，所以速度不增加組數。出不了需要的膠量時，表格會標「設備上限 x×」，說明是針嘴、壓力或速度卡住。</li>
