@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { VERDICTS, VERDICT_TERMS, shortLabel, overLabel, missLabel, verdictGlossaryHtml } from '../src/ui/verdicts.js';
 
-const main = readFileSync(new URL('../src/main.js', import.meta.url), 'utf8');
+const main = readFileSync(new URL('../src/app/optimizer.js', import.meta.url), 'utf8');
 const css = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');
 
 test('every verdict has a label, a badge style, a plain explanation and what to do about it', () => {
