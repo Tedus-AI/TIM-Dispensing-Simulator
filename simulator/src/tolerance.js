@@ -4,15 +4,26 @@
 //  - least coverage and highest thermal resistance: less glue into the widest gap;
 //  - most squeeze-out: more glue into the narrowest gap.
 // A drifting dispenser changes its flow at the same path and timing, so every deposit cell scales alike.
+import { judge } from './goals.js';
 
-export const TOLERANCE_DEFAULTS = Object.freeze({ dose: 0.1, gap: null });
+// null = automatic: the dispenser's usual drift, and 10 % of the gap.
+export const TOLERANCE_DEFAULTS = Object.freeze({ dose: null, gap: null });
 export const MIN_GAP = 0.02; // mm, the squeeze estimate's lower limit
+
+/**
+ * Usual drift of the dispensed volume by dispenser (v3.3): time-pressure ±10 % (it follows the paste's viscosity,
+ * i.e. temperature and age, and the syringe's fill level), a progressive-cavity pump ±3 % (it meters by its
+ * geometry). Engineering assumptions, not measured on this equipment.
+ */
+export const DOSE_TOLERANCE = Object.freeze({ R75: 0.1, P300: 0.03 });
+export const doseToleranceOf = (architecture) => DOSE_TOLERANCE[architecture] ?? DOSE_TOLERANCE.R75;
 
 /** Gap tolerance used when none is set: 10 % of the gap, to 0.01 mm. */
 export const defaultGapTolerance = (gap) => Math.max(0.01, Math.round(gap * 10) / 100);
 
 /** The three cases of a check: nominal, lean (−dose, +gap) and rich (+dose, −gap). */
-export function toleranceCases(gap, { dose = TOLERANCE_DEFAULTS.dose, gap: gapTol = null } = {}) {
+export function toleranceCases(gap, { dose: doseTol = null, gap: gapTol = null, architecture } = {}) {
+  const dose = doseTol ?? doseToleranceOf(architecture);
   const dg = gapTol ?? defaultGapTolerance(gap);
   return [
     { id: 'nominal', label: '標稱', dose: 1, gap },
@@ -37,33 +48,50 @@ export function scaledRun(run, factor) {
 /** One case's result against the goals. */
 export function toleranceRow(c, squeeze, goals) {
   const s = squeeze.summary;
-  const short = Math.max(0, goals.coverage - s.coveredPercent);
-  const over = Math.max(0, s.squeezeOutMm - goals.overflow);
-  return {
-    ...c,
-    depositedMl: s.depositedMl,
-    volumeRatio: s.volumeRatio,
-    coveredPercent: s.coveredPercent,
-    squeezeOutMm: s.squeezeOutMm,
-    voidCount: s.voidCount,
-    voidAreaMm2: s.voidAreaMm2,
-    bondLineMm: s.thermal.bondLineMm,
-    stalled: s.press?.stalled ?? null,
-    resistance: s.thermal.resistance,
-    rise: s.thermal.rise,
-    short,
-    over,
-    pass: short <= 1e-9 && over <= 1e-9,
-  };
+  return judgeRow(
+    {
+      ...c,
+      depositedMl: s.depositedMl,
+      volumeRatio: s.volumeRatio,
+      coveredPercent: s.coveredPercent,
+      squeezeOutMm: s.squeezeOutMm,
+      squeezeOutMaxMm: s.squeezeOutMaxMm,
+      voidCount: s.voidCount,
+      voidAreaMm2: s.voidAreaMm2,
+      bondLineMm: s.thermal.bondLineMm,
+      gapMm: c.gap,
+      stalled: s.press ? s.press.stalled : 'unknown',
+      pressTime: s.press?.pressTime ?? null,
+      airHeld: s.press?.airHeld === true,
+      resistance: s.thermal.resistance,
+      rise: s.thermal.rise,
+    },
+    goals,
+  );
 }
+const judgeRow = (r, goals) => ({ ...r, ...judge(r, goals) });
+
+/** The same three squeezes against other goals (v3.2): what was computed does not depend on the goals. */
+export const judgeTolerance = (rows, goals) => rows.map((r) => judgeRow(r, goals));
 
 /** Worst values over the rows and whether every case passes. */
 export function toleranceVerdict(rows) {
+  const off = rows.filter((r) => !r.seated);
   return {
     pass: rows.every((r) => r.pass),
     coverage: Math.min(...rows.map((r) => r.coveredPercent)),
     overflow: Math.max(...rows.map((r) => r.squeezeOutMm)),
+    farthest: Math.max(...rows.map((r) => r.squeezeOutMaxMm ?? r.squeezeOutMm)),
     rise: Math.max(...rows.map((r) => r.rise)),
+    pressTime: Math.max(...rows.map((r) => r.pressTime ?? 0)),
     resistance: Math.max(...rows.map((r) => r.resistance)),
+    // Worst miss of each goal over the cases, in the form judge() gives.
+    short: Math.max(...rows.map((r) => r.short)),
+    over: Math.max(...rows.map((r) => r.over)),
+    hot: Math.max(...rows.map((r) => r.hot)),
+    slow: Math.max(...rows.map((r) => r.slow)),
+    seated: !off.length,
+    unknown: off.length > 0 && off.every((r) => r.unknown),
+    offSpacer: off.map((r) => r.label),
   };
 }

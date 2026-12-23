@@ -1,6 +1,7 @@
 import { estimateCompression } from './compression.js';
 import { tuneDose } from './tuning.js';
-import { evaluateTask, calibrateTask, chooseProcess, NEEDLES } from './optimize.js';
+import { simulate } from './engine.js';
+import { evaluateTask, calibrateTask, chooseProcess, metricsOf, NEEDLES } from './optimize.js';
 
 // Squeeze estimates, dose tuning and optimiser evaluations run here (the optimiser
 // spreads its evaluations over a pool of these workers) so the 3D view stays responsive.
@@ -35,6 +36,12 @@ self.onmessage = (event) => {
       const transfer = [];
       for (const f of result.grid.frames) transfer.push(f.coverage.buffer, f.trapped.buffer, f.air.buffer);
       self.postMessage({ id, ok: true, result }, transfer);
+      return;
+    }
+    if (type === 'preview') {
+      // Settings that are only being considered: dispensed and pressed, the figures alone.
+      const run = simulate(payload.config);
+      self.postMessage({ id, ok: true, result: metricsOf(run, estimateCompression(slim(run), { ...payload.heat, frames: 0 })) });
       return;
     }
     if (type === 'tune') {

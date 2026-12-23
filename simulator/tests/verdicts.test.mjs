@@ -4,12 +4,12 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { VERDICTS, VERDICT_TERMS, shortLabel, overLabel, missLabel, verdictGlossaryHtml } from '../src/ui/verdicts.js';
 
-const main = readFileSync(new URL('../src/main.js', import.meta.url), 'utf8');
+const main = readFileSync(new URL('../src/app/optimizer.js', import.meta.url), 'utf8');
 const css = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');
 
 test('every verdict has a label, a badge style, a plain explanation and what to do about it', () => {
   const ids = Object.keys(VERDICTS);
-  assert.deepEqual(ids, ['pass', 'marginal', 'needle', 'equipment', 'cycle', 'narrow', 'short', 'over', 'both', 'partial', 'pending', 'unfinished']);
+  assert.deepEqual(ids, ['pass', 'marginal', 'needle', 'equipment', 'cycle', 'seat', 'narrow', 'short', 'over', 'both', 'hot', 'slow', 'recheck', 'partial', 'pending', 'unfinished']);
   const labels = new Set();
   for (const id of ids) {
     const v = VERDICTS[id];
@@ -47,9 +47,9 @@ test('the table takes every verdict from the list: no badge text of its own', ()
   const used = [...body.matchAll(/verdict\(\s*(?:text \? )?'(\w+)'(?: : '(\w+)')?/g)].flatMap((m) => [m[1], m[2]].filter(Boolean));
   assert.ok(used.length >= 9, `found ${used.length}`);
   for (const id of used) assert.ok(VERDICTS[id], `${id} is explained`);
-  // The numbered ones go through missLabel (short, over or both); the rest are named directly.
+  // Coverage and overflow go through missedAmount (short, over or both); the rest are named directly.
   for (const id of Object.keys(VERDICTS).filter((k) => !['over', 'both'].includes(k))) assert.ok(used.includes(id), `${id} is given by the table`);
-  assert.match(body, /missLabel\(/);
+  assert.match(body, /missedAmount\(/);
   // No verdict is written out in the table code any more.
   assert.doesNotMatch(body, /badge\('(?:ok|mid|no)-badge'/);
   for (const v of Object.values(VERDICTS)) if (!/x/.test(v.label)) assert.ok(!body.includes(`'${v.label}'`), `${v.label} is not repeated`);
@@ -84,5 +84,5 @@ test('the explanations use everyday words: no symbols or jargon left unexplained
   for (const word of ['標稱', '漂移', '魯棒', 'robust', '≥', '≤', 'fCov', '可行窗口']) assert.ok(!text.includes(word), `${word} is not used`);
   // Words the verdicts lean on are explained in the terms above them.
   const terms = VERDICT_TERMS.map((t) => t.term).join(' ');
-  for (const word of ['窗口', '容差', '複核', '網格']) assert.ok(terms.includes(word), `${word} is explained`);
+  for (const word of ['窗口', '公差', '複核', '網格']) assert.ok(terms.includes(word), `${word} is explained`);
 });

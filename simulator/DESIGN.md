@@ -1,5 +1,16 @@
 # 點膠研究室 · 機構與實作契約
 
+## v3.4.0（2026-12-23）
+
+- `src/main.js` 拆成 `src/app/` 模組；`main.js` 只剩啟動（讀回上次設定、舊預設升級）。`app/storage.js` 不依賴任何模組，供 `state.js` 在最先載入時讀取。
+- `recipes.js`：`recipeConfig`（四種組合的預設）、`applyRecipe`（整組換）、`keepDose`（換圖樣維持膠量）、`isOldDefault`。契約：新增膠材或設備時補一組 `START_DRIVE`，`tests/recipes-v34.test.mjs` 會檢查膠量與達標。
+- `S.keep = { ml, speed }`：要維持的膠量，與「到極限才改速度」以前的速度；換圖樣從那個速度開始找，來回切換才會回到原設定。
+- `app/press.js`：`schedulePress()` 是唯一的重算入口；`S.press` 保留上一次結果，`pressFresh()` 判斷是否對應目前設定，匯出與存情境前等 `pressReady()`。
+- `app/fields.js`：設定改變後用 `renderTabLater()` 重畫分頁——等瀏覽器把焦點移到下一格、按鍵放開之後才換掉欄位，並還原焦點與捲動。直接呼叫 `renderTab()` 只用在切分頁。
+- `ui/verdicts.js`：`issueParts(text)` 給每一種提醒短標題；引擎或壓合新增提醒時在 `ISSUE_TITLES` 補一條，測試限制標題 24 字以內。壓合時間一律用 `pressTimeOf(m)` 顯示（`airHeld` 時加「約」）。
+- `ui/chart.js`：依容器的像素尺寸繪製，字級固定 13 px，不再縮放 viewBox。
+- `style.css`：最小字級 13 px；紅色只給錯誤，未達標用琥珀色；`.stage[data-show]` 為 `machine`／`press`。中央視窗的大小不得小於第 41 份的表。
+
 ## v3.1.1（2026-11-11）
 
 - 新檔 `ui/verdicts.js`：

@@ -7,7 +7,8 @@ import { judge, rank, optimizeSettings, searchSpace } from '../src/optimize.js';
 
 const registry = JSON.parse(readFileSync(new URL('../../data/engineering_defaults_v0.3.json', import.meta.url)));
 const goals = { coverage: 90, overflow: 3 };
-const row = (depositedMl, coveredPercent, squeezeOutMm) => ({ depositedMl, coveredPercent, squeezeOutMm });
+// `stalled: null`: the plate reached the spacer (a result that does not say so never passes, v3.2).
+const row = (depositedMl, coveredPercent, squeezeOutMm) => ({ depositedMl, coveredPercent, squeezeOutMm, stalled: null });
 
 test('ranking: passing rows by least material, then failing rows by how far they miss', () => {
   assert.equal(judge(row(0.5, 92, 2), goals).pass, true);
@@ -75,7 +76,7 @@ test('robust search: the nominal dose keeps the tolerance inside the window and 
   const config = { ...fromRegistry(registry, 'grease'), mode: 'pattern', speed: 10, pathSettings: { ...heat, pattern: 'n', spacing: 5, edgeInset: 2 } };
   const goal = { coverage: 80, overflow: 6 };
   const progress = [];
-  const r = await optimizeSettings(config, heat, { goals: goal, tolerance: 0.1, nozzle: 'fixed', vars: { speed: { search: false } }, searchCell: 1, keep: 2, verify: 1, bisections: 3, onProgress: (p) => progress.push(p) });
+  const r = await optimizeSettings(config, heat, { goals: goal, tolerance: 0.1, gapTolerance: 0, nozzle: 'fixed', vars: { speed: { search: false } }, searchCell: 1, keep: 2, verify: 1, bisections: 3, onProgress: (p) => progress.push(p) });
   assert.ok(r.evaluations > 4 && progress.length === r.evaluations + 1 && progress.at(-1) === 1 && r.complete);
   assert.ok(progress.slice(0, -1).every((p, i, a) => p < 1 && (i === 0 || p >= a[i - 1])), 'progress rises and only reaches 1 at the end');
   assert.equal(r.knob.key, 'pressure');
@@ -138,7 +139,7 @@ test('nozzle matching picks standard needles sized to the bead of each pitch', a
   const heat = { shape: 'rectangle', width: 16, depth: 16, offsetX: 0, offsetY: 0, gap: 0.5, cellSize: 1, power: 10, ...PRESS_DEFAULTS, airMode: 'vent' };
   // Volumetric PCP: flow does not depend on the needle, so the search stays fast.
   const config = { ...fromRegistry(registry, 'grease', 'P300'), mode: 'pattern', speed: 20, pathSettings: { ...heat, pattern: 'serpentine', spacing: 4, edgeInset: 2 } };
-  const r = await optimizeSettings(config, heat, { goals: { coverage: 80, overflow: 6 }, nozzle: 'match', searchCell: 1, keep: 1, verify: 0, bisections: 1 });
+  const r = await optimizeSettings(config, heat, { goals: { coverage: 80, overflow: 6 }, tolerance: 0.1, gapTolerance: 0, nozzle: 'match', searchCell: 1, keep: 1, verify: 0, bisections: 1 });
   assert.equal(r.knob.key, 'rpm');
   const ids = new Set(NEEDLES.map((n) => n.id));
   assert.ok(r.candidates.every((c) => ids.has(c.diameter)));
@@ -246,10 +247,11 @@ test('search variables: path type, pitch, inset and spiral start are the geometr
   assert.equal(count('point'), 1);
   assert.equal(count('line'), s.insets.length);
   assert.equal(count('star'), s.insets.length);
+  assert.deepEqual([count('n'), count('perimeter')], [s.insets.length, s.insets.length], 'v3.3: the N and the outline');
   assert.equal(count('serpentine'), s.spacings.length * s.insets.length);
   assert.equal(count('spiral'), 2 * count('serpentine'));
   assert.ok(s.varies.pattern && s.varies.spiralDirection && s.varies.speed);
-  assert.ok(s.geometries.filter((g) => ['line', 'star', 'point'].includes(g.type)).every((g) => g.spacing == null));
+  assert.ok(s.geometries.filter((g) => ['line', 'star', 'n', 'perimeter', 'point'].includes(g.type)).every((g) => g.spacing == null));
   assert.equal(new Set(s.geometries.map((g) => g.key)).size, s.geometries.length, 'unique keys');
   // Travel speed cannot be searched while it is the dose knob.
   const locked = searchSpace(config, heat, 5, vars, 'motion');
@@ -316,13 +318,13 @@ test('ranking within 1 % of material prefers the less stretched bead, then the s
   assert.ok(beadDeviation({ speedRatio: 0.3 }) > 0 && beadDeviation({ speedRatio: 1, drags: true }) === 1);
 });
 
-test('a pass whose worst overflow is within one cell of the limit is marginal and ranks after the steady passes of its band', async () => {
+test('a pass whose worst overflow is within the calculation noise of the limit is marginal and ranks after the steady passes of its band', async () => {
   const { passMargin, resultOrder } = await import('../src/optimize.js');
   const g = { coverage: 95, overflow: 3 };
-  // Overflow is read at cell centres: 0.15 mm short of the limit on a 0.3 mm grid is within the noise.
-  assert.ok(passMargin({ coveredPercent: 95.3, squeezeOutMm: 2.85 }, g, 0.3).marginal);
-  assert.ok(!passMargin({ coveredPercent: 95.3, squeezeOutMm: 2.55 }, g, 0.3).marginal);
-  assert.ok(!passMargin({ coveredPercent: 95.3, squeezeOutMm: 2.7 }, g, 0.3).marginal, 'one whole cell left is enough');
+  // Under a glass plate the noise of the overflow is 0.3 cells, beside a component 0.1 (overflow.js interpolates).
+  const at = (left, cell, plate) => passMargin({ coveredPercent: 95.3, squeezeOutMm: g.overflow - left }, g, cell, plate).marginal;
+  assert.ok(at(0.08, 0.3, 'glass') && !at(0.1, 0.3, 'glass') && !at(0.15, 0.3, 'glass'));
+  assert.ok(at(0.02, 0.3, 'part') && !at(0.04, 0.3, 'part') && at(0.08, 1, 'part') && at(0.08, 0.3), 'a record without a plate is one with the glass plate');
   // Coverage sits on the goal by construction (nominal = left window edge / (1 - tolerance)): never marginal.
   const m = passMargin({ coveredPercent: 95.01, squeezeOutMm: 2 }, g, 0.3);
   assert.ok(!m.marginal && Math.abs(m.coverage - 0.01) < 1e-9 && Math.abs(m.coverageNoise - 0.15) < 1e-12);
@@ -337,7 +339,7 @@ test('a pass whose worst overflow is within one cell of the limit is marginal an
     reached: true,
     cycleOk: true,
     verified: true,
-    marginal: passMargin({ coveredPercent: 95.2, squeezeOutMm: worstOvf }, g, 0.3).marginal,
+    marginal: passMargin({ coveredPercent: 95.2, squeezeOutMm: worstOvf }, g, 0.5).marginal,
   });
   const list = [pass(1, 0.049, 2.6, 20, 2.9), pass(2, 0.0487, 2.7, 20.8, 2.4), pass(3, 0.0485, 3, 19.4, 2.4), pass(4, 0.0491, 3, 20.1, 2.3)];
   const order = (rows, settled) => [...rows].sort(resultOrder(rows, { goals: g, settled })).map((c) => c.id);

@@ -3,7 +3,9 @@ import { MATERIALS } from './materials.js';
 
 // Inspection visualisation of the squeeze estimate, not a mechanical glass/fixture model.
 // World mm, Z up. The film top sits at the plate's lower face; trapped-air cells are drawn in a colour the
-// page chooses (one of four, so it can differ from the material colour).
+// page chooses (one of four, so it can differ from the material colour). The plate is either a glass plate larger
+// than the glue, or (v3.3) the component itself, as large as the heat source, with the squeezed-out glue as a
+// fillet along its edge; it is drawn see-through in both cases.
 
 // Perceptually ordered ramp for "when did the front arrive" (early = deep blue, late = warm yellow).
 const RAMP = [
@@ -130,12 +132,57 @@ export function createCompressionScene(config, settings, result, { plateMargin =
   voidMesh.renderOrder = 4;
   group.add(voidMesh);
 
-  // Generic glass inspection plate spanning the heat source and all material with a margin.
+  // Squeezed-out glue beside a component plate: a quarter ellipse swept along the outline, as far out as its reach
+  // and as high as the fillet stands. One ring of FILLET + 1 vertices per outline point, from the workpiece up.
+  const onPart = settings.plate === 'part' && Boolean(result.edge?.height);
+  const FILLET = 8;
+  const outer = onPart ? result.edge.points : [];
+  const filletPositions = new Float32Array(outer.length * (FILLET + 1) * 3);
+  const filletGeometry = new THREE.BufferGeometry();
+  filletGeometry.setAttribute('position', new THREE.BufferAttribute(filletPositions, 3));
+  const filletMaterial = own(new THREE.MeshPhysicalMaterial({ color: new THREE.Color((MATERIALS[config.material] || MATERIALS.putty).color).multiplyScalar(0.9), roughness: 0.55, metalness: 0, clearcoat: 0.2, clearcoatRoughness: 0.5, side: THREE.DoubleSide, envMapIntensity: 0.6 }));
+  const fillet = new THREE.Mesh(filletGeometry, filletMaterial);
+  fillet.name = 'squeezed-out fillet';
+  fillet.castShadow = true;
+  fillet.receiveShadow = true;
+  fillet.visible = onPart;
+  group.add(fillet);
+  function setFillet(beyond) {
+    if (!onPart || !beyond) return;
+    const m = outer.length;
+    outer.forEach((p, k) => {
+      for (let j = 0; j <= FILLET; j++) {
+        const a = (j / FILLET) * (Math.PI / 2);
+        const out = beyond.reach[k] * Math.cos(a);
+        const v = 3 * (k * (FILLET + 1) + j);
+        filletPositions[v] = p.x + p.nx * out;
+        filletPositions[v + 1] = p.y + p.ny * out;
+        filletPositions[v + 2] = z + beyond.height[k] * Math.sin(a);
+      }
+    });
+    const index = [];
+    for (let k = 0; k < m; k++) {
+      const next = (k + 1) % m;
+      if (Math.max(beyond.reach[k], beyond.reach[next]) < 0.02) continue;
+      for (let j = 0; j < FILLET; j++) {
+        const a = k * (FILLET + 1) + j;
+        const b = next * (FILLET + 1) + j;
+        index.push(a, b, b + 1, a, b + 1, a + 1);
+      }
+    }
+    filletGeometry.setIndex(index);
+    filletGeometry.attributes.position.needsUpdate = true;
+    filletGeometry.computeVertexNormals();
+    filletGeometry.computeBoundingSphere();
+  }
+
+  // The plate: the component over its own footprint, or a generic glass plate spanning the heat source and all
+  // material with a margin.
   let minX = settings.offsetX - sourceWidth / 2;
   let maxX = settings.offsetX + sourceWidth / 2;
   let minY = settings.offsetY - sourceDepth / 2;
   let maxY = settings.offsetY + sourceDepth / 2;
-  for (let i = 0; i < n; i++) {
+  for (let i = 0; i < n && !onPart; i++) {
     if (!(Number(grid.coverage[i]) > 1e-7)) continue;
     const gx = grid.originX + (i % grid.cols) * grid.cellSize;
     const gy = grid.originY + Math.floor(i / grid.cols) * grid.cellSize;
@@ -145,12 +192,16 @@ export function createCompressionScene(config, settings, result, { plateMargin =
     maxY = Math.max(maxY, gy + grid.cellSize);
   }
   const plateThickness = 3;
-  const plateGeometry = new THREE.BoxGeometry(maxX - minX + 2 * plateMargin, maxY - minY + 2 * plateMargin, plateThickness);
+  const margin = onPart ? 0 : 2 * plateMargin;
+  const plateGeometry =
+    onPart && settings.shape === 'circle'
+      ? new THREE.CylinderGeometry(sourceWidth / 2, sourceWidth / 2, plateThickness, 96).rotateX(Math.PI / 2)
+      : new THREE.BoxGeometry(maxX - minX + margin, maxY - minY + margin, plateThickness);
   const plate = new THREE.Mesh(
     plateGeometry,
     own(new THREE.MeshPhysicalMaterial({ color: 0xcfeaf5, transparent: true, opacity: 0.1, roughness: 0.05, metalness: 0, clearcoat: 0.4, depthWrite: false, side: THREE.DoubleSide })),
   );
-  plate.name = 'transparent inspection plate';
+  plate.name = onPart ? 'component as plate' : 'transparent inspection plate';
   plate.renderOrder = 5;
   group.add(plate);
   plate.add(new THREE.LineSegments(new THREE.EdgesGeometry(plateGeometry), own(new THREE.LineBasicMaterial({ color: 0x4aa7c4, transparent: true, opacity: 0.8, depthWrite: false }))));
@@ -195,6 +246,7 @@ export function createCompressionScene(config, settings, result, { plateMargin =
     const gap = f.gap;
     plate.position.set((minX + maxX) / 2, (minY + maxY) / 2, z + gap + plateThickness / 2);
     outline.position.z = z + gap + 0.02;
+    setFillet(f.outside ?? (current === frames.length - 1 ? result.edge : null));
     // The air cells' colour sits half way up the film: seen through the plate it fills each hole up to the
     // middle of its walls, i.e. exactly the bubble's footprint; from the side it shows inside the hole.
     voidMesh.position.z = z + 0.5 * gap;
@@ -260,6 +312,7 @@ export function createCompressionScene(config, settings, result, { plateMargin =
     group,
     source,
     film,
+    fillet,
     voids: voidMesh,
     plate,
     frameCount: frames.length,

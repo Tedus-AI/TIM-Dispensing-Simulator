@@ -2,6 +2,7 @@ import { beadProfile, dotDimensions, pasteRheology } from './engine.js';
 import { pointOnPath } from './path-planning.js';
 import { MATERIALS } from './materials.js';
 import { runField } from './deposit.js';
+import { PLATES, WITHIN, sourceEdge, nearestEdge, filletAlong, filletHeight, contourAlong, overflowOf } from './overflow.js';
 
 /*
  * Squeeze estimate (v1.1): a time-stepped Hele-Shaw squeeze between two flat parallel plates.
@@ -22,15 +23,23 @@ import { runField } from './deposit.js';
  * Power-law film (v2.0) with a Bingham yield stress (v2.2): the paste can only flow where the pressure gradient
  * exceeds 2τy/h, so a press force spread over the film cannot drive it below the plastic-limit gap where the
  * film carries the whole force at that gradient (F = 2τy/h · ∫ distance-to-front dA); the plate stops there.
+ * Air sealed in by the glue can carry much of the force (v3.3.2; a picture frame with 10 kgf: over half). The plate then
+ * waits for the air to work its way out through the thinnest film, one cell wide here: the place is the weak spot of
+ * the bead, the moment is only a rough figure.
  * While it flows, the yield part is added to the viscous pressures (additive Herschel–Bulkley lubrication
  * approximation). The yield stress also holds pockets after seating. Not a validated rheology or fingering
  * solution.
+ * What presses (v3.3, `plate`): 'glass' is a flat plate larger than all the glue, as in a transparent test; 'part'
+ * is the component itself, as large as the heat source: glue that leaves its edge is no longer pressed, so the film
+ * is shorter and the plate comes down sooner. How far the glue ends up outside is read in overflow.js.
  */
 
 export const ATM = 101325; // Pa
 export const KGF = 9.80665; // N
 export const AIR_MODES = Object.freeze(['compressible', 'rigid', 'vent']);
 export const PRESS_DEFAULTS = Object.freeze({ airMode: 'compressible', pressKgf: 10, pressSpeed: 1, settleTime: 300, holdTime: 0 });
+/** What presses in new settings (v3.3). A record without the field is from before and means 'glass'. */
+export const NEW_PLATE = 'part';
 
 const MAX_CELLS = 90000;
 const FILLED = 0;
@@ -43,6 +52,14 @@ const CG_TOL = 5e-5; // per-cell volume residual / cell volume; 20× below DRY s
 const FRONT = 0.8; // target front overshoot per plate step (cells)
 const PICARD = 30; // power-law face-factor iterations at most per solve
 const PICARD_TOL = 1e-2; // relative pressure change that ends them (press time within 0.5 % of 2e-3)
+// With sealed air (v3.3.2) a plate step may move the air by about this much: DRAIN of a cell into the film, PUSH of
+// a cell of film into the air, SWING of a pocket's volume, and the plate speed by e^JUMP. Twice that is retried.
+const AIR_STEP = { drain: 0.3, push: 0.5, swing: 0.2, jump: 0.5 };
+const AIR_SHARE = 0.1; // of the press force on sealed air from which these limits apply in full
+export const AIR_HOLDS = 0.25; // part of the press force from which sealed air counts as holding the plate up
+const SEAL_STEP = 0.01; // ln h: how closely the thickness at which a large pocket closes is found (sets its gas)
+const AIR_LOAD = 0.02; // relative accuracy of the force carried by film and sealed air together
+const AIR_FLOOR = 1e-5; // smallest such step (ln h): one cell of a large pocket's wall is a few 1e-4 of its area
 
 // The deposited nozzle footprint extends slightly past either end of the path.
 function pathPoint(path, s) {
@@ -95,72 +112,110 @@ export function squeezeRheology(config, options = {}) {
   return { viscosity, flowIndex, yieldStress };
 }
 
-// Jacobi-preconditioned conjugate gradient. Rows 0..m−1 are film cells (4 faces each, `nb`/`w`);
+// Conjugate gradient. Rows 0..m−1 are film cells (4 faces each, `nb`/`w`, in the order left, right, down, up);
 // rows m.. are pocket nodes, coupled only through the film cells' faces (the matrix stays symmetric).
-// v2.2: one pass per iteration does the update and both reductions, p·Ap comes out of the product, and the
-// work vectors are reused between solves (same arithmetic as before, about a third less memory traffic).
+// Preconditioner (v3.3): modified incomplete Cholesky without fill, MIC(0), on the film cells, whose numbers rise
+// along the rows, so the left and down neighbours come first; the pocket nodes keep their diagonal. It needs
+// about a third of the iterations of the diagonal scaling used before, each about twice the work.
+const MIC_KEEP = 0.97; // share of the dropped fill moved to the diagonal
+const MIC_FLOOR = 0.25; // a pivot below this share of the diagonal falls back to the diagonal
 let cgBuf = null;
 function cgVectors(size) {
   if (!cgBuf || cgBuf.r.length < size) {
     const len = Math.max(size, Math.ceil((cgBuf?.r.length ?? 0) * 1.5));
-    cgBuf = { r: new Float64Array(len), p: new Float64Array(len), q: new Float64Array(len), inv: new Float64Array(len) };
+    cgBuf = Object.fromEntries(['r', 'p', 'q', 'z', 'inv', 'wl', 'wd', 'wr', 'wu'].map((k) => [k, new Float64Array(len)]));
+    for (const k of ['jl', 'jd', 'jr', 'ju']) cgBuf[k] = new Int32Array(len);
   }
   return cgBuf;
 }
 function solvePressure(m, size, nb, w, diag, rhs, x, absTol2) {
-  const { r, p, q, inv } = cgVectors(size);
+  const { r, p, q, z, inv, wl, wd, wr, wu, jl, jd, jr, ju } = cgVectors(size);
+  // Film neighbours apart from the rest: a face without a film cell behind it points at the cell itself with
+  // weight 0, so the sweeps below run without branches. Faces to pocket nodes go to a list.
+  const pocketFace = [];
+  for (let k = 0; k < m; k++) {
+    const e = 4 * k;
+    const side = (j, we, at, weight) => {
+      const film = j >= 0 && j < m;
+      at[k] = film ? j : k;
+      weight[k] = film ? we : 0;
+      if (j >= m) pocketFace.push(k, j, we);
+    };
+    side(nb[e], w[e], jl, wl);
+    side(nb[e + 1], w[e + 1], jr, wr);
+    side(nb[e + 2], w[e + 2], jd, wd);
+    side(nb[e + 3], w[e + 3], ju, wu);
+  }
+  for (let k = 0; k < m; k++) {
+    const l = jl[k];
+    const d = jd[k];
+    const pivot = diag[k] - wl[k] * (wl[k] + MIC_KEEP * wu[l]) * inv[l] * (l < k ? 1 : 0) - wd[k] * (wd[k] + MIC_KEEP * wr[d]) * inv[d] * (d < k ? 1 : 0);
+    inv[k] = 1 / (pivot > MIC_FLOOR * diag[k] ? pivot : diag[k]);
+  }
+  for (let k = m; k < size; k++) inv[k] = 1 / diag[k];
   // out = A·v; returns v·out.
   const apply = (v, out) => {
-    for (let k = m; k < size; k++) out[k] = diag[k] * v[k];
+    for (let k = 0; k < size; k++) out[k] = diag[k] * v[k];
+    for (let f = 0; f < pocketFace.length; f += 3) {
+      const k = pocketFace[f];
+      const j = pocketFace[f + 1];
+      out[k] -= pocketFace[f + 2] * v[j];
+      out[j] -= pocketFace[f + 2] * v[k];
+    }
     let dot = 0;
     for (let k = 0; k < m; k++) {
-      const vk = v[k];
-      let s = diag[k] * vk;
-      const e0 = 4 * k;
-      for (let e = e0; e < e0 + 4; e++) {
-        const j = nb[e];
-        if (j < 0) continue;
-        s -= w[e] * v[j];
-        if (j >= m) out[j] -= w[e] * vk;
-      }
-      out[k] = s;
-      dot += vk * s;
+      out[k] -= wl[k] * v[jl[k]] + wr[k] * v[jr[k]] + wd[k] * v[jd[k]] + wu[k] * v[ju[k]];
+      dot += v[k] * out[k];
     }
     for (let k = m; k < size; k++) dot += v[k] * out[k];
     return dot;
   };
+  // z = M⁻¹·r (one sweep up, one down); returns r·z.
+  const precondition = () => {
+    for (let k = 0; k < m; k++) {
+      z[k] = 0;
+      z[k] = (r[k] + wl[k] * z[jl[k]] + wd[k] * z[jd[k]]) * inv[k];
+    }
+    let dot = 0;
+    for (let k = m - 1; k >= 0; k--) {
+      const zk = z[k] + (wr[k] * z[jr[k]] + wu[k] * z[ju[k]]) * inv[k];
+      z[k] = zk;
+      dot += r[k] * zk;
+    }
+    for (let k = m; k < size; k++) {
+      z[k] = r[k] * inv[k];
+      dot += r[k] * z[k];
+    }
+    return dot;
+  };
   apply(x, q);
-  let rz = 0;
   let rr = 0;
   let norm0 = 0;
   for (let k = 0; k < size; k++) {
-    inv[k] = 1 / diag[k];
-    const rk = rhs[k] - q[k];
-    r[k] = rk;
-    const zk = rk * inv[k];
-    p[k] = zk;
-    rz += rk * zk;
-    rr += rk * rk;
+    r[k] = rhs[k] - q[k];
+    rr += r[k] * r[k];
     norm0 += rhs[k] * rhs[k];
   }
   const tol = Math.max(1e-20 * norm0, absTol2);
+  if (rr <= tol) return x;
+  let rz = precondition();
+  for (let k = 0; k < size; k++) p[k] = z[k];
   for (let it = 0; it < 4000; it++) {
-    if (rr <= tol) break;
     const pq = apply(p, q);
     if (!(pq > 0)) break;
     const alpha = rz / pq;
-    let next = 0;
     rr = 0;
     for (let k = 0; k < size; k++) {
       x[k] += alpha * p[k];
       const rk = r[k] - alpha * q[k];
       r[k] = rk;
-      next += rk * rk * inv[k];
       rr += rk * rk;
     }
+    if (rr <= tol) break;
+    const next = precondition();
     const beta = next / rz;
     rz = next;
-    for (let k = 0; k < size; k++) p[k] = r[k] * inv[k] + beta * p[k];
+    for (let k = 0; k < size; k++) p[k] = z[k] + beta * p[k];
   }
   return x;
 }
@@ -169,7 +224,8 @@ function solvePressure(m, size, nb, w, diag, rhs, x, absTol2) {
  * Squeeze a rasterised deposit. `raster` = { cols, rows, cellSize, volume (mm³ per cell) }.
  * `settings` = { gap, airMode, force (N), pressSpeed (mm/s cap), viscosity (Pa·s), yieldStress (Pa),
  *   settleTime (s), holdTime (s, optional press-time limit: the plate stops where it is then), frames,
- *   sourceFraction (per cell, for frame coverage), trace (debug callback after every air classification),
+ *   sourceFraction (per cell, for frame coverage), plate (1 per cell under the plate; without it the plate
+ *   covers the whole grid), outside (volume, h → the glue beyond the plate's edge per outline point, for frames), trace (debug callback after every air classification),
  *   progress (callback(fraction 0–1, plate height) after every accepted press step) }.
  */
 export function squeezeRaster(raster, settings) {
@@ -190,7 +246,9 @@ export function squeezeRaster(raster, settings) {
   const kappaOf = (h, dt) => cn * h ** (2 + 1 / nIndex) * K ** (-1 / nIndex) * dt * cellSize ** (1 - 1 / nIndex);
   const dtOf = (h, kappa) => kappa / kappaOf(h, 1);
   // A unit solve's pressures scale as κ^-n (κ^-1 when Newtonian), so the load fixes κ in closed form.
-  const kappaForLoad = (unit, F) => (unit / F) ** (1 / nIndex);
+  // At the first touch cells that count as filled but still have a little room can take more than the full ones give:
+  // a load of zero or just below, which is no resistance yet (the plate keeps its approach speed).
+  const kappaForLoad = (unit, F) => (unit > 0 ? (unit / F) ** (1 / nIndex) : 0);
   const force = settings.force;
   const tauY = settings.yieldStress || 0;
   const settle = Math.max(0, settings.settleTime ?? PRESS_DEFAULTS.settleTime);
@@ -200,8 +258,60 @@ export function squeezeRaster(raster, settings) {
   const sourceFraction = settings.sourceFraction || null;
   let sourceArea = 0;
   if (sourceFraction) for (let i = 0; i < n; i++) sourceArea += sourceFraction[i] * area;
+  // Cells beyond the plate's edge (v3.3): open to the air at any thickness. Material that crosses the edge stays
+  // there, unpressed, and does not hold back what follows; estimateCompression gives it a shape (overflow.js).
+  const off = new Uint8Array(n);
+  if (settings.plate) for (let i = 0; i < n; i++) off[i] = settings.plate[i] ? 0 : 1;
   let crest = 0;
-  for (let i = 0; i < n; i++) crest = Math.max(crest, volume[i] / area);
+  for (let i = 0; i < n; i++) if (!off[i]) crest = Math.max(crest, volume[i] / area);
+  /** How full a cell in front of the film is; the film ends at the plate's edge. */
+  const fillOf = (j, cap) => (off[j] ? 0 : Math.min(1, Math.max(0, volume[j] / cap)));
+
+  // Working window (v3.3): the cells the plate can touch, i.e. those with material (under the plate) and one dry
+  // cell around them, which is always open. Everything outside is open air, so no loop has to visit it.
+  let wx0 = cols;
+  let wx1 = -1;
+  let wy0 = rows;
+  let wy1 = -1;
+  function growWindow() {
+    const wet = (x, y) => volume[y * cols + x] > 0 && !off[y * cols + x];
+    if (wx1 < 0) {
+      for (let y = 0; y < rows; y++)
+        for (let x = 0; x < cols; x++)
+          if (wet(x, y)) {
+            wx0 = Math.min(wx0, x);
+            wx1 = Math.max(wx1, x);
+            wy0 = Math.min(wy0, y);
+            wy1 = Math.max(wy1, y);
+          }
+      if (wx1 < 0) [wx0, wx1, wy0, wy1] = [0, 0, 0, 0];
+      wx0 = Math.max(0, wx0 - 1);
+      wy0 = Math.max(0, wy0 - 1);
+      wx1 = Math.min(cols - 1, wx1 + 1);
+      wy1 = Math.min(rows - 1, wy1 + 1);
+      return;
+    }
+    // A step moves material into neighbouring cells only: look at the window's own rim.
+    for (let again = true; again; ) {
+      again = false;
+      let left = false;
+      let right = false;
+      let low = false;
+      let high = false;
+      for (let y = wy0; y <= wy1; y++) {
+        left = left || wet(wx0, y);
+        right = right || wet(wx1, y);
+      }
+      for (let x = wx0; x <= wx1; x++) {
+        low = low || wet(x, wy0);
+        high = high || wet(x, wy1);
+      }
+      if (left && wx0 > 0) again = Boolean(wx0--);
+      if (right && wx1 < cols - 1) again = Boolean(++wx1);
+      if (low && wy0 > 0) again = Boolean(wy0--);
+      if (high && wy1 < rows - 1) again = Boolean(++wy1);
+    }
+  }
 
   const neighbours = (i, out) => {
     const x = i % cols;
@@ -233,40 +343,55 @@ export function squeezeRaster(raster, settings) {
   const gauge = (b) => b.gas / Math.max(b.air, 1e-12) - ATM;
 
   function classify(cap, h, record = true) {
+    growWindow();
     const lim = cap * (1 - DRY);
-    const dry = (i) => volume[i] < lim && state[i] !== FROZEN;
+    const dry = (i) => off[i] || (volume[i] < lim && state[i] !== FROZEN);
+    const inWindow = (j) => {
+      const x = j % cols;
+      return j >= wy0 * cols && j < (wy1 + 1) * cols && x >= wx0 && x <= wx1;
+    };
     reach.fill(0);
     let top = 0;
-    for (let i = 0; i < n; i++) {
-      const x = i % cols;
-      if ((x === 0 || x === cols - 1 || i < cols || i >= n - cols) && dry(i)) {
-        reach[i] = 1;
-        stack[top++] = i;
-      }
+    const enter = (i) => {
+      if (reach[i] || !dry(i)) return;
+      reach[i] = 1;
+      stack[top++] = i;
+    };
+    for (let x = wx0; x <= wx1; x++) {
+      enter(wy0 * cols + x);
+      enter(wy1 * cols + x);
+    }
+    for (let y = wy0; y <= wy1; y++) {
+      enter(y * cols + wx0);
+      enter(y * cols + wx1);
     }
     while (top) {
       const i = stack[--top];
       for (const j of neighbours(i, nbBuf))
-        if (j >= 0 && !reach[j] && dry(j)) {
+        if (j >= 0 && !reach[j] && inWindow(j) && dry(j)) {
           reach[j] = 1;
           stack[top++] = j;
         }
     }
     if (mode !== 'compressible') {
-      for (let i = 0; i < n; i++) {
-        if (state[i] === FROZEN) continue;
-        if (!dry(i)) state[i] = FILLED;
-        else if (reach[i] || mode === 'vent') state[i] = OPEN;
-        else state[i] = FROZEN;
-      }
+      for (let y = wy0; y <= wy1; y++)
+        for (let i = y * cols + wx0; i <= y * cols + wx1; i++) {
+          if (state[i] === FROZEN) continue;
+          if (!dry(i)) state[i] = FILLED;
+          else if (reach[i] || mode === 'vent') state[i] = OPEN;
+          else state[i] = FROZEN;
+        }
       return;
     }
     prevState.set(state);
     prevPocket.set(pocketOf);
     comp.fill(-1);
     const comps = [];
-    for (let i0 = 0; i0 < n; i0++) {
-      if (comp[i0] >= 0 || reach[i0] || !(volume[i0] < lim)) continue;
+    // Cells beyond the plate's edge are open even where glue from outside surrounds them; the rim of the window is
+    // open, so a component never leaves the window.
+    for (let y = wy0; y <= wy1; y++)
+     for (let i0 = y * cols + wx0; i0 <= y * cols + wx1; i0++) {
+      if (comp[i0] >= 0 || reach[i0] || off[i0] || !(volume[i0] < lim)) continue;
       const c = { cells: [], fresh: 0, drained: 0, prior: new Map() };
       comp[i0] = comps.length;
       stack[0] = i0;
@@ -279,7 +404,7 @@ export function squeezeRaster(raster, settings) {
         else if (prevState[i] === OPEN) c.fresh += a;
         else c.drained += a; // film cell the pocket's own air moved into this step
         for (const j of neighbours(i, nbBuf))
-          if (j >= 0 && comp[j] < 0 && !reach[j] && volume[j] < lim) {
+          if (j >= 0 && comp[j] < 0 && !reach[j] && !off[j] && volume[j] < lim) {
             comp[j] = comps.length;
             stack[top++] = j;
           }
@@ -288,7 +413,7 @@ export function squeezeRaster(raster, settings) {
     }
     state.fill(OPEN);
     pocketOf.fill(-1);
-    for (let i = 0; i < n; i++) if (!(volume[i] < lim)) state[i] = FILLED;
+    for (let y = wy0; y <= wy1; y++) for (let i = y * cols + wx0; i <= y * cols + wx1; i++) if (!off[i] && !(volume[i] < lim)) state[i] = FILLED;
     const claimed = new Set();
     const next = new Map();
     // Each previous pocket's gas is split over the components its air now occupies: its former cells
@@ -305,7 +430,7 @@ export function squeezeRaster(raster, settings) {
         add(b, share);
       }
     }
-    for (let i = 0; i < n; i++) if (prevState[i] === POCKET && reach[i]) add(prevPocket[i], air(i, cap));
+    if (pockets.size) for (let y = wy0; y <= wy1; y++) for (let i = y * cols + wx0; i <= y * cols + wx1; i++) if (prevState[i] === POCKET && reach[i]) add(prevPocket[i], air(i, cap));
     // Gas before this step: a record reused by one component must not shrink another's share.
     const priorGas = new Map([...pockets.values()].map((b) => [b.id, b.gas]));
     for (const c of comps) {
@@ -366,7 +491,7 @@ export function squeezeRaster(raster, settings) {
       next.set(rec.id, rec);
     }
     const reached = new Set();
-    for (let i = 0; i < n; i++) if (prevState[i] === POCKET && state[i] === OPEN) reached.add(prevPocket[i]);
+    if (pockets.size) for (let y = wy0; y <= wy1; y++) for (let i = y * cols + wx0; i <= y * cols + wx1; i++) if (prevState[i] === POCKET && state[i] === OPEN) reached.add(prevPocket[i]);
     const merged = new Set();
     for (const c of comps) for (const b of c.prior.keys()) merged.add(b);
     for (const [id, old] of pockets) {
@@ -390,17 +515,18 @@ export function squeezeRaster(raster, settings) {
   const dist = new Float64Array(n);
   const ring = new Int32Array(n);
   function holdPressures(h) {
-    if (!(tauY > 0)) {
+    if (!(tauY > 0) || !pockets.size) {
       for (const b of pockets.values()) b.hold = 0;
       return;
     }
     dist.fill(Infinity);
     let count = 0;
-    for (let i = 0; i < n; i++)
-      if (state[i] === OPEN) {
-        dist[i] = 0;
-        stack[count++] = i;
-      }
+    for (let y = wy0; y <= wy1; y++)
+      for (let i = y * cols + wx0; i <= y * cols + wx1; i++)
+        if (state[i] === OPEN) {
+          dist[i] = 0;
+          stack[count++] = i;
+        }
     // `stack` holds the cells at the current distance, `ring` those one film step further.
     let level = 0;
     while (count) {
@@ -425,7 +551,7 @@ export function squeezeRaster(raster, settings) {
       level++;
     }
     const best = new Map();
-    for (let i = 0; i < n; i++) {
+    for (let y = wy0; y <= wy1; y++) for (let i = y * cols + wx0; i <= y * cols + wx1; i++) {
       if (state[i] !== POCKET) continue;
       for (const j of neighbours(i, nbBuf)) if (j >= 0 && state[j] === FILLED) best.set(pocketOf[i], Math.min(best.get(pocketOf[i]) ?? Infinity, dist[j]));
     }
@@ -483,16 +609,19 @@ export function squeezeRaster(raster, settings) {
   }
   function yieldLoad(h) {
     if (!(tauY > 0)) return 0;
+    // Inside the window only: its rim is open, so no cell outside is nearer to a film cell than one on the rim.
+    const wide = wx1 - wx0 + 1;
+    const high = wy1 - wy0 + 1;
     let open = false;
-    for (let y = 0; y < rows; y++) {
-      const row = y * cols;
-      for (let x = 0; x < cols; x++) {
+    for (let y = wy0; y <= wy1; y++) {
+      const row = y * cols + wx0;
+      for (let x = 0; x < wide; x++) {
         const o = state[row + x] === OPEN;
         lineIn[x] = o ? 0 : BIG;
         open = open || o;
       }
-      transform(cols);
-      for (let x = 0; x < cols; x++) {
+      transform(wide);
+      for (let x = 0; x < wide; x++) {
         edt[row + x] = lineOut[x];
         nearestX[row + x] = lineArg[x];
       }
@@ -500,13 +629,15 @@ export function squeezeRaster(raster, settings) {
     if (!open) return 0;
     const cap = h * area;
     let sum = 0;
-    for (let x = 0; x < cols; x++) {
-      for (let y = 0; y < rows; y++) lineIn[y] = edt[y * cols + x];
-      transform(rows);
-      for (let y = 0; y < rows; y++) {
-        if (state[y * cols + x] !== FILLED) continue;
-        const front = lineArg[y] * cols + nearestX[lineArg[y] * cols + x]; // the nearest open cell
-        sum += Math.max(0, Math.sqrt(lineOut[y]) - 0.5 + Math.min(1, Math.max(0, volume[front] / cap)));
+    for (let x = 0; x < wide; x++) {
+      const at = wy0 * cols + wx0;
+      for (let y = 0; y < high; y++) lineIn[y] = edt[at + y * cols + x];
+      transform(high);
+      for (let y = 0; y < high; y++) {
+        if (state[at + y * cols + x] !== FILLED) continue;
+        const row = at + lineArg[y] * cols;
+        const front = row + nearestX[row + x]; // the nearest open cell
+        sum += Math.max(0, Math.sqrt(lineOut[y]) - 0.5 + fillOf(front, cap));
       }
     }
     return ((2 * tauY) / h) * sum * cellSize * area * 1e-6;
@@ -517,7 +648,7 @@ export function squeezeRaster(raster, settings) {
   const warm = new Float64Array(n);
   function build(cap, activePockets) {
     const cells = [];
-    for (let i = 0; i < n; i++) if (state[i] === FILLED) idx[i] = cells.push(i) - 1;
+    for (let y = wy0; y <= wy1; y++) for (let i = y * cols + wx0; i <= y * cols + wx1; i++) if (state[i] === FILLED) idx[i] = cells.push(i) - 1;
     const m = cells.length;
     const node = new Map();
     activePockets.forEach((b, k) => node.set(b.id, m + k));
@@ -547,7 +678,7 @@ export function squeezeRaster(raster, settings) {
         }
         if (s === FROZEN) continue;
         // Ghost front: the interface sits inside the partly filled neighbour, (½ + fill) cells away.
-        const g = 1 / (0.5 + Math.min(1, Math.max(0, volume[j] / cap)));
+        const g = 1 / (0.5 + fillOf(j, cap));
         if (s === OPEN) {
           open.push(k, j, g);
           diag[k] += g;
@@ -648,14 +779,19 @@ export function squeezeRaster(raster, settings) {
     const phi = (g2) => half * Math.log(g2 > floor2 ? g2 : floor2);
     const mix = (old, now) => (beta >= 1 ? now : old + beta * (now - old));
     const diag = new Float64Array(size);
+    // Each face between two film cells once, from the cell to its right or upper neighbour (slots 1 and 3); the
+    // neighbour sees the same face in its slot 0 or 2.
     for (let k = 0; k < m; k++)
-      for (let e = 4 * k; e < 4 * k + 4; e++) {
+      for (let e = 4 * k + 1; e < 4 * k + 4; e += 2) {
         const j = nb[e];
         if (j < 0 || j >= m) continue;
-        const across = e - 4 * k < 2 ? (gy[k] + gy[j]) / 2 : (gx[k] + gx[j]) / 2;
+        const across = e === 4 * k + 1 ? (gy[k] + gy[j]) / 2 : (gx[k] + gx[j]) / 2;
         phiW[e] = mix(phiW[e], phi(sq(w0[e] * (x[k] - x[j]), across)));
-        sys.w[e] = w0[e] * Math.exp(phiW[e]);
-        diag[k] += sys.w[e];
+        const g = w0[e] * Math.exp(phiW[e]);
+        sys.w[e] = g;
+        sys.w[4 * j + (e === 4 * k + 1 ? 0 : 2)] = g;
+        diag[k] += g;
+        diag[j] += g;
       }
     for (let f = 0, q = 0; f < open0.length; f += 3, q++) {
       const k = open0[f];
@@ -681,10 +817,10 @@ export function squeezeRaster(raster, settings) {
   // Solve with film conductance κ (kappaOf; h³Δt/12μ when Newtonian, mm³/Pa); pocket nodes use Newton on
   // pV = const. With κ = 1 and no pockets the unknowns are in volume units ("unit" solve) and scale with κ^-n.
   // A power-law film also iterates its face factors until the pressures settle.
-  function solve(sys, kappa, guessScale = 1, tight = false) {
+  function solve(sys, kappa, guessScale = 1, tight = false, from = null) {
     const { m, size, nb, w, rhsVol, activePockets: act, pface } = sys;
     const x = new Float64Array(size);
-    for (let k = 0; k < m; k++) x[k] = warm[sys.cells[k]] * guessScale;
+    for (let k = 0; k < m; k++) x[k] = (from ? from[k] : warm[sys.cells[k]]) * guessScale;
     const B = act.length;
     const V0 = act.map((b) => b.air);
     // A pocket's gas carries the whole film pressure at its wall: the viscous part solved here plus, with a yield
@@ -804,7 +940,7 @@ export function squeezeRaster(raster, settings) {
     }
     // Front overshoot: how far past full a receiving cell ends up (≈ cells the front should have moved).
     let front = 0;
-    for (let f = 0; f < open.length; f += 3) front = Math.max(front, (trial[open[f + 1]] - sys.cap) / sys.cap);
+    for (let f = 0; f < open.length; f += 3) if (!off[open[f + 1]]) front = Math.max(front, (trial[open[f + 1]] - sys.cap) / sys.cap);
     for (let f = 0; f < pface.length; f += 5) front = Math.max(front, (trial[pface[f + 1]] - sys.cap) / sys.cap);
     let swing = 0;
     sys.activePockets.forEach((b, k) => (swing = Math.max(swing, Math.abs(sol.inflow[k]) / (b.air + 0.5 * sys.cap))));
@@ -818,11 +954,50 @@ export function squeezeRaster(raster, settings) {
     sys.activePockets.forEach((b, k) => (s += Math.max(0, sol.q[k] + sol.hold[k]) * b.cells));
     return s * area * 1e-6;
   }
+  /** Force (N) that pockets carry for good: their yield-stress hold (at plate height h when it is not known yet). */
+  const airHold = (list, h = 0) => {
+    if (h) holdPressures(h);
+    return list.reduce((a, b) => a + (Number.isFinite(b.hold) ? b.hold : 0) * b.cells, 0) * area * 1e-6;
+  };
   const unitLoad = (sys, sol) => {
     let s = 0;
     for (let k = 0; k < sys.m; k++) s += sol.x[k];
     return s * area * 1e-6;
   };
+
+  // κ at which film and sealed air together carry the force F (N), not below `least` (the approach speed). The air's
+  // share depends on where its wall stands and not on κ^-n, so the load is solved for: secant steps in ln κ inside a
+  // bracket (the load only falls as κ grows). v2.2 to v3.3.1 accepted a load within 35 % of F and scaled the time by
+  // κ^-n; where a large pocket held the plate, each step's time could be off by 2× and the film moved too far.
+  let slope = -nIndex; // d ln load / d ln κ, from the last solves
+  function carry(sys, kappa0, least, F) {
+    const floor = least > 0 ? Math.log(least) : -Infinity;
+    let low = -Infinity;
+    let high = Infinity;
+    let at = Math.log(kappa0);
+    let prev = null;
+    let sol = null;
+    let off = 0; // ln(load / F)
+    for (let q = 0; q < 12; q++) {
+      sol = solve(sys, Math.exp(at), prev ? Math.exp(nIndex * (prev.at - at)) : 1, false, prev && prev.x);
+      off = Math.log(Math.max(1e-12, load(sys, sol) / F));
+      if (prev && Math.abs(at - prev.at) > 1e-6) slope = Math.max(-1.5 * nIndex, Math.min(-0.02, (off - prev.off) / (at - prev.at)));
+      if (off < 0 && at <= floor + 1e-9) break; // the approach speed holds the plate back, not the force
+      if (Math.abs(off) < AIR_LOAD && Math.abs(off / slope) < 0.1) break;
+      if (off > 0) low = at;
+      else high = at;
+      if (high - low < 1e-4) break;
+      prev = { at, off, x: sol.x };
+      let to = at - Math.max(-3, Math.min(3, off / slope));
+      if (!(to > low && to < high)) to = (low + high) / 2;
+      at = Math.max(floor, to);
+    }
+    const kappa = Math.exp(at);
+    const held = off < 0 && at <= floor + 1e-9;
+    // The little that is left of the load goes into the duration.
+    const kappaTime = held ? kappa : Math.max(least, kappa * Math.exp(Math.max(-0.1, Math.min(0.1, -off / slope))));
+    return { sol, kappa, kappaTime, applied: held ? F * Math.exp(off) : F };
+  }
 
   // Rejected steps must leave the air bookkeeping untouched.
   const saveAir = () => ({
@@ -851,6 +1026,7 @@ export function squeezeRaster(raster, settings) {
     const air = new Uint8Array(n); // air share of the cell (pockets and rigid trapped air), 0–255
     let covered = 0;
     for (let i = 0; i < n; i++) {
+      if (off[i]) continue;
       const f = state[i] === FROZEN ? 0 : Math.min(1, volume[i] / cap);
       cov[i] = Math.round(f * 255);
       if (state[i] === FROZEN || (state[i] === POCKET && f < 0.5)) trapped[i] = 1;
@@ -876,8 +1052,45 @@ export function squeezeRaster(raster, settings) {
       coveredPercent: sourceArea > 0 ? (covered / sourceArea) * 100 : 0,
       bubbles: count,
       bubbleKPa: maxP / 1000,
+      ...(settings.outside ? { outside: settings.outside(volume, h) } : {}),
     });
   };
+
+  // The plate stands still at h while pockets above their yield-stress hold push the film away, for `limit` seconds
+  // at most. `after` runs on every accepted step; it ends the rest when it returns true. Returns whether the pockets
+  // came to rest.
+  let restSteps = 0;
+  function rest(h, first, limit, after) {
+    const cap = h * area;
+    let dt = first;
+    let spent = 0;
+    for (let iter = 0; iter < 800; iter++) {
+      holdPressures(h);
+      const act = [...pockets.values()].filter((b) => gauge(b) - b.hold > HELD);
+      if (!act.length) break;
+      if (spent >= limit * (1 - 1e-9)) return false;
+      const step = Math.min(dt, limit - spent);
+      const sys = build(cap, act);
+      if (sys.m === 0) break;
+      const sol = solve(sys, kappaOf(h, step));
+      const t = trialVolumes(sys, sol);
+      if ((t.negative || t.drain > 0.6 || t.swing > 0.3) && dt > 1e-6) {
+        dt *= 0.5;
+        continue;
+      }
+      volume.set(t.trial);
+      for (let q = 0; q < sys.m; q++) warm[sys.cells[q]] = sol.x[q];
+      act.forEach((b, q) => (b.q = sol.q[q]));
+      spent += step;
+      time += step;
+      restSteps++;
+      classify(cap, h);
+      if (after(spent)) break;
+      if (t.swing < 0.05 && t.drain < 0.15) dt *= 2;
+      else if (t.swing < 0.12) dt *= 1.3;
+    }
+    return true;
+  }
 
   // ── phase 1: constant force press from the crest down to the spacer gap ──
   // The plate step adapts so the film front advances about one cell per step (one pressure solve moves
@@ -904,6 +1117,27 @@ export function squeezeRaster(raster, settings) {
   let coarse = false;
   let stalled = null; // 'yield': the force cannot push the paste further; 'time': the hold time ran out
   let peakForce = 0;
+  let peakAir = 0; // largest part of the force that sealed air carried
+  let airTime = 0; // s with more than AIR_HOLDS of the force on it
+  // Time of a step (v3.3.1). Its solve gives the plate speed at the step's final thickness, but with the film as it
+  // was at the step's start. That alone is slow by the thinning (11 % on a full disc, 0.07 steps, n = 1) and fast by
+  // the film that spreads meanwhile (up to 8 % under a glass plate). The speed at the start follows from it for an
+  // unchanged film, v ∝ h^((2n+1)/n) times what the yield part leaves of the force; the speed at the end, with the
+  // film of the end, is known once the next step is solved. Until then the film is taken to spread as in the last step.
+  const between = (from, to, vFrom, vTo) => {
+    // Plate travel with a power law between the two speeds, never above the approach speed.
+    if (vFrom >= vmax && vTo >= vmax) return (from - to) / vmax;
+    const e = Math.log(vFrom / vTo) / Math.log(from / to);
+    const knee = from * (vmax / vFrom) ** (1 / e); // where the force-limited speed crosses the approach speed
+    const a = vFrom > vmax ? knee : from;
+    const b = vTo > vmax ? knee : to;
+    const x = Math.log(a / b);
+    const q = e - 1;
+    return (from - a + b - to) / vmax + (a / Math.min(vmax, vFrom * (a / from) ** e)) * (Math.abs(q * x) < 1e-9 ? x : Math.expm1(q * x) / q);
+  };
+  const GROW_MAX = (3 * (nIndex + 3)) / (2 * nIndex); // three times a free disc's R^(n+3) with R² ∝ 1/h
+  const SLOW_MAX = 2;
+  let last = null; // the last step: its time stays open until the next solve
   while (hCur > gap * (1 + 1e-12)) {
     if (Number.isFinite(holdLimit) && time >= holdLimit * (1 - 1e-9)) {
       stalled = 'time';
@@ -942,10 +1176,42 @@ export function squeezeRaster(raster, settings) {
     const Fv = force - Fy;
     const act = mode === 'compressible' ? [...pockets.values()] : [];
     if (act.length && tauY > 0) holdPressures(h);
+    // Sealed air held by the yield stress carries its part for good (v3.3.2). Where film and air together hold the
+    // plate (to within the accuracy of the load), the plate waits: the air above its hold goes on pushing the film
+    // away, and either breaks out, after which the plate moves on, or comes to rest, and the plate has stopped.
+    if (!crushed && act.length && Fy + airHold(act) >= force * (1 - AIR_LOAD)) {
+      restoreAir(saved);
+      if (dln > 1e-3) {
+        dln *= 0.5;
+        substeps++;
+        continue;
+      }
+      let broke = false;
+      const before = time;
+      if (last) last = null;
+      rest(hCur, Math.max(dtLast, 1e-3), holdLimit - time, () => (broke = yieldLoad(hCur) + airHold([...pockets.values()], hCur) < force * (1 - 2 * AIR_LOAD)));
+      steps += restSteps;
+      restSteps = 0;
+      if (broke && !coarse) {
+        dtLast = Math.max(dtLast, time - before);
+        dln = 0.01;
+        continue;
+      }
+      stalled = time >= holdLimit * (1 - 1e-9) ? 'time' : 'yield';
+      break;
+    }
     const sys = build(cap, act);
     if (!crushed && (sys.m === 0 || sys.excess <= 1e-12 * cap)) {
       if (Number.isFinite(vmax) && sys.m) time += (hCur - h) / vmax;
+      last = null;
       hCur = h; // the plate has not reached any material yet
+      continue;
+    }
+    // The gas of a pocket is the air under the plate when its ring closes: a large one is not closed a whole step late.
+    if (!coarse && dln > SEAL_STEP && act.some((b) => b.id >= saved.nextId && b.sealGap === h && b.cells > 0.05 * sys.m)) {
+      restoreAir(saved);
+      dln = Math.max(SEAL_STEP, dln * 0.35);
+      substeps++;
       continue;
     }
     let sol = null;
@@ -965,39 +1231,64 @@ export function squeezeRaster(raster, settings) {
         applied = unitLoad(sys, sol) / kappa ** nIndex;
       } else {
         kappa = Math.max(kappaSpeed, guess || Math.max(1e-30, kappaForLoad(unitLoad(sys, solve(build(cap, []), 1, 0)), Fv)));
-        let ratio = 1;
-        for (let r = 0; r < 3; r++) {
-          sol = solve(sys, kappa);
-          ratio = load(sys, sol) / Fv;
-          if (!(ratio > 0) || Math.abs(ratio - 1) < 0.35 || (ratio < 1 && kappa <= kappaSpeed * (1 + 1e-9))) break;
-          kappa = Math.max(kappaSpeed, kappa * Math.min(20, Math.max(0.05, ratio)) ** (1 / nIndex));
-        }
-        applied = ratio * Fv;
-        // The step accepts a load within 35 % of the force (the material moved is set by the plate step). Its
-        // duration is not: pressures scale as κ^-n, so the film carries exactly the force at κ·ratio^(1/n)
-        // (v2.2; before, the step time could be off by (1.35)^(1/n), about 2× for n = 0.4).
-        const speedHeld = kappa <= kappaSpeed * (1 + 1e-9) && ratio < 1;
-        kappaTime = ratio > 0 && Number.isFinite(ratio) && !speedHeld ? Math.max(kappaSpeed, kappa * ratio ** (1 / nIndex)) : kappa;
-        if (speedHeld) applied = Math.min(applied, Fv);
-        else applied = Fv;
+        ({ sol, kappa, kappaTime, applied } = carry(sys, kappa, kappaSpeed, Fv));
       }
       t = trialVolumes(sys, sol);
     }
-    if (!coarse && (crushed || t.negative || t.drain > 0.9 || t.swing > 0.6) && dln > 2e-4) {
+    const speed = (hCur - h) / dtOf(h, kappaTime || kappa);
+    const held = speed >= vmax * (1 - 1e-9);
+    const step = Math.log(hCur / h);
+    // Sealed air (v3.3.2): the step follows what the air does. It can stop the plate and go on eating its way out
+    // through the thinnest film, a cell at a time; steps of plate travel alone jumped over that.
+    // Bubbles too small to hold the plate only need the wider limits used before.
+    const sealed = act.length > 0;
+    let strain = 0;
+    let share = 0; // part of the force that the sealed air carries
+    if (sealed && !crushed) {
+      act.forEach((b, q) => (share += (Math.max(0, sol.q[q] + sol.hold[q]) * b.cells * area * 1e-6) / force));
+      const jump = last && last.sealed && !last.held ? Math.abs(Math.log(speed / last.speed)) : 0;
+      strain = Math.max(t.drain / AIR_STEP.drain, t.front / AIR_STEP.push, t.swing / AIR_STEP.swing, jump / AIR_STEP.jump) / (share < AIR_SHARE ? 1.5 : 1);
+    }
+    const smallest = share >= AIR_SHARE ? AIR_FLOOR : 2e-4;
+    if (!coarse && (crushed || t.negative || (sealed ? strain > 2 : t.drain > 0.9)) && dln > smallest) {
       restoreAir(saved);
-      dln *= 0.5;
+      dln = Math.max(smallest, dln * (strain > 2 ? Math.max(0.2, 0.9 / strain) : 0.5));
       substeps++;
       continue;
     }
-    const dt = dtOf(h, kappaTime || kappa);
+    const yieldEases = Fy > 0 && !held ? ((force - (Fy * h) / hCur) / Fv) ** (1 / nIndex) : 1;
+    // Sealed air carried less at the step's start, when it was less compressed (v3.3.2). `viscous` is the part of the
+    // load that follows the speed; the rest goes with the pressure of the air.
+    let airEases = 1;
+    if (share > 0 && !held) {
+      const viscous = Math.min(1, -slope / nIndex);
+      const before = saved.pockets.reduce((a, b) => a + Math.max(0, b.p) * b.cells, 0) * area * 1e-6;
+      airEases = Math.max(1, (1 - (1 - viscous) * Math.min(1, before / (share * force))) / viscous) ** (1 / nIndex);
+    }
+    const vStart = speed * (hCur / h) ** (2 + 1 / nIndex) * yieldEases * airEases;
+    // What the film's change took off the speed in the last step (log). Near a stall, with a sealed bubble carrying
+    // the load, it jumps by orders of magnitude for other reasons: kept to a factor e² per step.
+    const slowed = last && !last.held && !held ? Math.log(last.speed / vStart) : 0;
+    const due = last ? between(last.from, hCur, last.vStart, last.speed * Math.exp(-Math.max(-SLOW_MAX, Math.min(SLOW_MAX, slowed)))) - last.dt : 0;
+    const grow = last ? Math.max(-GROW_MAX, Math.min(GROW_MAX, slowed / last.step)) : 0;
+    const dt = held ? (hCur - h) / vmax : between(hCur, h, vStart, speed * Math.exp(-grow * step));
     // A step without a finite duration would end the press at once as if a hold time had run out.
-    if (!Number.isFinite(dt) || dt < 0) throw new Error('壓合計算的時間步長不是有限值；請回報這組設定');
-    // Do not run past the hold time by more than 2 %: retry a shorter step that ends about there.
-    if (!coarse && time + dt > holdLimit * 1.02 && dln > 2e-4) {
+    if (!Number.isFinite(dt + due) || dt < 0) throw new Error('壓合計算的時間步長不是有限值；請回報這組設定');
+    // Do not run past the hold time by more than 2 %: retry a shorter step that ends about there. The plate stays
+    // where it is when the last step, now that its time is known, already used up the hold, or when even the
+    // smallest step outlasts it (near a stall).
+    const used = time + due >= holdLimit;
+    if (used || time + due + dt > holdLimit * 1.02) {
       restoreAir(saved);
-      dln = Math.max(2e-4, dln * Math.max(0.05, Math.min(0.9, (0.9 * (holdLimit - time)) / dt)));
-      substeps++;
-      continue;
+      if (!used && dln > 2e-4) {
+        dln = Math.max(2e-4, dln * Math.max(0.05, Math.min(0.9, (0.9 * (holdLimit - time - due)) / dt)));
+        substeps++;
+        continue;
+      }
+      if (last) for (let k = last.frame; k < frames.length; k++) frames[k].t = Math.min(holdLimit, frames[k].t + due);
+      time = holdLimit;
+      stalled = 'time';
+      break;
     }
     volume.set(t.trial);
     const scale = act.length ? 1 : kappa ** nIndex;
@@ -1006,14 +1297,20 @@ export function squeezeRaster(raster, settings) {
     // Force the press actually applies: the film's viscous load (below the set force while the approach-speed
     // cap holds the plate back) plus the yield part.
     peakForce = Math.max(peakForce, Fy + applied);
-    time += dt;
+    peakAir = Math.max(peakAir, share);
+    if (share > AIR_HOLDS) airTime += dt;
+    if (last) for (let k = last.frame; k < frames.length; k++) frames[k].t += due;
+    time += due + dt;
     dtLast = dt;
+    last = { from: hCur, vStart, speed, held, step, dt, frame: frames.length, sealed };
     kappaPrev = kappaTime || kappa;
     excessPrev = sys.excess;
     hCur = h;
     steps++;
     classify(cap, h, true);
     if (coarse) dln = DLN_MAX;
+    else if (sealed && pockets.size) dln = Math.max(smallest, Math.min(DLN_MAX, step * Math.max(0.3, Math.min(1.5, 0.9 / Math.max(strain, 0.01)))));
+    else if (sealed) dln = Math.min(DLN_MAX, Math.max(step, 0.01)); // the air is out: back to the film's own steps
     else if (t.front > FRONT || t.swing > 0.3) dln = Math.max(2e-4, dln * 0.6);
     else if (t.front < FRONT * 0.4 && t.swing < 0.15) dln = Math.min(DLN_MAX, dln * 1.25);
     while (target < targets.length && hCur <= targets[target] * (1 + 1e-9)) {
@@ -1039,39 +1336,16 @@ export function squeezeRaster(raster, settings) {
   let settled = true;
   if (mode === 'compressible' && settle > 0 && pockets.size) {
     phase = 'relax';
-    let dt = Math.min(Math.max(dtLast, 1e-3), settle / 20);
     const marks = Array.from({ length: Math.max(0, relaxFrames - 1) }, (_, k) => settle * 0.002 * 500 ** (k / Math.max(1, relaxFrames - 2)));
     let mark = 0;
-    for (let iter = 0; iter < 800; iter++) {
-      holdPressures(hEnd);
-      const act = [...pockets.values()].filter((b) => gauge(b) - b.hold > HELD);
-      if (!act.length) break;
-      if (relaxTime >= settle * (1 - 1e-9)) {
-        settled = false;
-        break;
-      }
-      const step = Math.min(dt, settle - relaxTime);
-      const sys = build(cap, act);
-      if (sys.m === 0) break;
-      const sol = solve(sys, kappaOf(hEnd, step));
-      const t = trialVolumes(sys, sol);
-      if ((t.negative || t.drain > 0.6 || t.swing > 0.3) && dt > 1e-6) {
-        dt *= 0.5;
-        continue;
-      }
-      volume.set(t.trial);
-      for (let q = 0; q < sys.m; q++) warm[sys.cells[q]] = sol.x[q];
-      act.forEach((b, q) => (b.q = sol.q[q]));
-      relaxTime += step;
-      time += step;
-      classify(cap, hEnd);
+    settled = rest(hEnd, Math.min(Math.max(dtLast, 1e-3), settle / 20), settle, (spent) => {
+      relaxTime = spent;
       while (mark < marks.length && relaxTime >= marks[mark]) {
         snapshot(hEnd, cap);
         mark++;
       }
-      if (t.swing < 0.05 && t.drain < 0.15) dt *= 2;
-      else if (t.swing < 0.12) dt *= 1.3;
-    }
+      return false;
+    });
   }
   // Final material overshoot: a few rounds with every pocket held in place (no time accounting).
   // Material sealed in by held pockets cannot move; stop once a round no longer reduces the total.
@@ -1111,6 +1385,8 @@ export function squeezeRaster(raster, settings) {
       stalled,
       finalGap: hEnd,
       peakForceN: peakForce,
+      airShare: peakAir,
+      airTime,
       yieldLoadN: tauY > 0 ? yieldLoad(hEnd) : 0,
       relaxTime,
       settled,
@@ -1124,6 +1400,9 @@ export function squeezeRaster(raster, settings) {
   };
 }
 
+const spanText = (t) => (t < 10 ? `${t.toFixed(1)} s` : t < 600 ? `${t.toFixed(0)} s` : t < 7200 ? `${(t / 60).toFixed(0)} 分鐘` : `${(t / 3600).toFixed(1)} 小時`);
+const FILLET_NOTE = 1; // mm: a fillet lower than this stays on the side of nearly every component
+
 export function estimateCompression(run, options) {
   const c = run.config;
   const o = { shape: 'rectangle', offsetX: 0, offsetY: 0, cellSize: 1, power: 25, frames: 0, ...PRESS_DEFAULTS, ...options };
@@ -1132,6 +1411,9 @@ export function estimateCompression(run, options) {
     if (!Number.isFinite(o[k])) throw new Error(`${k} 必須是有限數值`);
   if (!['rectangle', 'circle'].includes(o.shape)) throw new Error('熱源形狀必須為矩形或圓形');
   if (!AIR_MODES.includes(o.airMode)) throw new Error('夾氣處理方式無效');
+  if (o.plate == null) o.plate = 'glass'; // saved settings from before v3.3
+  if (!PLATES.includes(o.plate)) throw new Error('加壓板方式無效');
+  const onPart = o.plate === 'part';
   if (o.width <= 0 || o.width > 1000 || o.depth <= 0 || o.depth > 1000 || o.gap < 0.02 || o.gap > 10 || o.cellSize < 0.2 || o.cellSize > 10)
     throw new Error('熱源尺寸需為 0–1000 mm、間隙 0.02–10 mm、網格 0.2–10 mm');
   if (o.power < 0 || o.power > 10000) throw new Error('熱源功耗需介於 0 與 10000 W');
@@ -1177,10 +1459,11 @@ export function estimateCompression(run, options) {
     if (!(glue.maxX >= glue.minX)) glue = null;
   }
 
-  // Domain: heat source and deposit plus the farthest any material could travel (all of it as one disc).
-  // Cells beyond the workpiece simply count as off-workpiece; the workpiece itself is not gridded.
+  // Domain: heat source and deposit plus the farthest any material could travel (all of it as one disc); under a
+  // plate the size of the source it ends a cell or two outside. Cells beyond the workpiece simply count as
+  // off-workpiece; the workpiece itself is not gridded.
   const halfBead = Math.max(dot ? dot.radius : 0, ...sources.map((s) => s.width / 2), 0);
-  const spread = Math.sqrt(totalMm3 / (Math.PI * o.gap)) + halfBead + 4 * o.cellSize;
+  const spread = onPart ? halfBead + 2 * o.cellSize : Math.sqrt(totalMm3 / (Math.PI * o.gap)) + halfBead + 4 * o.cellSize;
   const xs = glue ? [glue.minX, glue.maxX] : sources.map((s) => s.x);
   const ys = glue ? [glue.minY, glue.maxY] : sources.map((s) => s.y);
   const minX = Math.min(o.offsetX - o.width / 2, c.offsetX, ...xs) - spread;
@@ -1188,15 +1471,23 @@ export function estimateCompression(run, options) {
   const minY = Math.min(o.offsetY - targetDepth / 2, c.offsetY, ...ys) - spread;
   const maxY = Math.max(o.offsetY + targetDepth / 2, c.offsetY, ...ys) + spread;
   let cellSize = Math.max(o.cellSize, Math.sqrt(((maxX - minX) * (maxY - minY)) / (MAX_CELLS * 0.89)));
-  let cols = Math.ceil((maxX - minX) / cellSize);
-  let rows = Math.ceil((maxY - minY) / cellSize);
-  while (cols * rows > MAX_CELLS) {
-    cellSize *= 1.02;
-    cols = Math.ceil((maxX - minX) / cellSize);
-    rows = Math.ceil((maxY - minY) / cellSize);
-  }
-  const originX = minX;
-  const originY = minY;
+  let cols;
+  let rows;
+  let originX;
+  let originY;
+  // Under a plate the size of the source, the grid lines are centred on the source, so its edges fall on them (to
+  // half a cell when its size is no multiple of the cell).
+  const centred = (centre, size, low) => {
+    const edge = centre - (Math.max(1, Math.round(size / cellSize)) * cellSize) / 2;
+    return edge - Math.ceil((edge - low) / cellSize - 1e-9) * cellSize;
+  };
+  const layOut = () => {
+    originX = onPart ? centred(o.offsetX, o.width, minX) : minX;
+    originY = onPart ? centred(o.offsetY, targetDepth, minY) : minY;
+    cols = Math.ceil((maxX - originX) / cellSize);
+    rows = Math.ceil((maxY - originY) / cellSize);
+  };
+  for (layOut(); cols * rows > MAX_CELLS; layOut()) cellSize *= 1.02;
   const n = cols * rows;
   const area = cellSize * cellSize;
   const centerX = (i) => originX + ((i % cols) + 0.5) * cellSize;
@@ -1277,10 +1568,31 @@ export function estimateCompression(run, options) {
       sourceSampleArea += f * area;
     }
 
+  // Glue beyond the plate's edge, or beyond the source where the plate goes on: its reach along the outline.
+  const grid = { originX, originY, cellSize, cols, rows };
+  const edge = sourceEdge({ shape: o.shape, width: o.width, depth: targetDepth, offsetX: o.offsetX, offsetY: o.offsetY });
+  const plate = onPart ? Uint8Array.from(sourceFraction, (f) => (f >= 0.5 ? 1 : 0)) : null;
+  // The share of a cell's glue that is outside the source: all of it, less the film under the source's own part.
+  const outsideOf = (i, v, cap) => (plate && !plate[i] ? v - sourceFraction[i] * Math.min(v, cap) : v * (1 - sourceFraction[i]));
+  let outside = null;
+  if (onPart) {
+    const bin = Int32Array.from({ length: n }, (_, i) => (sourceFraction[i] < 1 ? nearestEdge(edge, centerX(i), centerY(i)) : -1));
+    // Glue laid beyond the edge in the first place reaches at least as far as it was laid.
+    const laid = contourAlong(edge, grid, Float32Array.from(deposit, (v) => Math.min(1, v / (o.gap * area))));
+    outside = (volume, h) => {
+      const out = new Float64Array(edge.points.length);
+      for (let i = 0; i < n; i++) if (bin[i] >= 0 && volume[i] > 0) out[bin[i]] += outsideOf(i, volume[i], h * area);
+      const reach = filletAlong(edge, out, h, cellSize);
+      const height = reach.map((r) => filletHeight(r, h));
+      for (let k = 0; k < reach.length; k++) reach[k] = Math.max(reach[k], laid[k]);
+      return { reach, height };
+    };
+  }
+
   const force = o.pressKgf * KGF;
   const sq = squeezeRaster(
     { cols, rows, cellSize, volume: deposit },
-    { gap: o.gap, airMode: o.airMode, force, pressSpeed: o.pressSpeed, viscosity, flowIndex, yieldStress, settleTime: o.settleTime, holdTime: o.holdTime, frames: o.frames, sourceFraction, trace: o.trace, progress: o.progress },
+    { plate, outside, gap: o.gap, airMode: o.airMode, force, pressSpeed: o.pressSpeed, viscosity, flowIndex, yieldStress, settleTime: o.settleTime, holdTime: o.holdTime, frames: o.frames, sourceFraction, trace: o.trace, progress: o.progress },
   );
   const volume = sq.volume;
   const cap = sq.cap;
@@ -1288,7 +1600,7 @@ export function estimateCompression(run, options) {
 
   // Material still standing above the plate at the final gap (sealed by rigid trapped air).
   let unresolved = 0;
-  for (let i = 0; i < n; i++) unresolved += Math.max(0, volume[i] - cap);
+  for (let i = 0; i < n; i++) if (!plate || plate[i]) unresolved += Math.max(0, volume[i] - cap);
 
   // Final metrics at the assembly gap. Air fraction per cell: a rigid trapped cell is all air; a
   // compressible pocket cell holds its unfilled share.
@@ -1300,7 +1612,6 @@ export function estimateCompression(run, options) {
   let offWorkpiece = 0;
   let accounted = 0;
   let wetArea = 0;
-  let squeezeOut = 0;
   for (let i = 0; i < n; i++) {
     const v = volume[i];
     const s = sq.state[i];
@@ -1308,20 +1619,16 @@ export function estimateCompression(run, options) {
     airFraction[i] = s === FROZEN ? 1 : s === POCKET ? 1 - coverage[i] : 0;
     voidMask[i] = s === FROZEN || (s === POCKET && coverage[i] < 0.5) ? 1 : 0;
     coveredArea += sourceFraction[i] * coverage[i] * area;
-    wetArea += coverage[i] * area;
-    inside += v * sourceFraction[i];
+    inside += v - outsideOf(i, v, cap);
     offWorkpiece += v * (1 - partFraction[i]);
     accounted += v;
-    if (coverage[i] >= 0.5 && sourceFraction[i] < 0.5) {
-      const x = centerX(i) - o.offsetX;
-      const y = centerY(i) - o.offsetY;
-      const out =
-        o.shape === 'circle'
-          ? Math.hypot(x, y) - o.width / 2
-          : Math.hypot(Math.max(0, Math.abs(x) - o.width / 2), Math.max(0, Math.abs(y) - o.depth / 2));
-      squeezeOut = Math.max(squeezeOut, out);
-    }
+    // Beyond the plate there is a fillet, not a film.
+    if (plate && !plate[i]) coverage[i] = 0;
+    wetArea += coverage[i] * area;
   }
+  const beyond = onPart ? outside(volume, sq.gap) : { reach: contourAlong(edge, grid, coverage), height: null };
+  const overflow = overflowOf(edge, beyond.reach);
+  const fillet = onPart ? beyond.height.reduce((a, b) => Math.max(a, b), 0) : null;
   // Air pockets: compressible pockets by identity, rigid ones as connected frozen cells.
   const voids = [];
   const pocketById = new Map(sq.pockets.map((b) => [b.id, b]));
@@ -1414,6 +1721,7 @@ export function estimateCompression(run, options) {
     pressTime: sq.press.time,
     holdTime: o.holdTime,
     stalled: sq.press.stalled,
+    gapMm: o.gap,
     finalGapMm: bondLine,
     peakForceN: sq.press.peakForceN,
     peakForceKgf: sq.press.peakForceN / KGF,
@@ -1422,6 +1730,9 @@ export function estimateCompression(run, options) {
     settled: sq.press.settled,
     seatPressureKPa: sq.press.seatPressureKPa,
     peakBubbleKPa: sq.press.peakBubbleKPa,
+    airShare: sq.press.airShare, // largest part of the press force that sealed air carried
+    airTime: sq.press.airTime, // s for which that was more than AIR_HOLDS
+    airHeld: sq.press.airShare >= AIR_HOLDS,
     sealed: sq.press.sealed,
     vented: sq.press.vented,
     collapsed: sq.press.collapsed,
@@ -1433,12 +1744,15 @@ export function estimateCompression(run, options) {
 
   const AIR_TEXT = {
     compressible: '被膠包圍的空氣依 pV = 常數（等溫）壓縮與回脹，可隨膠流移動、在膠牆變薄時排出',
-    rigid: '被膠包圍的乾區凍結為不可變形的夾氣（v1.0 剛性牆）',
+    rigid: '被膠包圍的乾區凍結為不可變形的夾氣（剛性牆）',
     vent: '被膠包圍的空氣假設全部排出（覆蓋率上限）',
   };
   // `issues`: the warnings that call for a change of settings; the rest describe what the model leaves out.
   const issues = [];
   const warnings = [
+    onPart
+      ? `壓板就是元件本身（${o.shape === 'circle' ? `Ø${o.width}` : `${o.width} × ${o.depth}`} mm）：膠一出元件邊緣就不再受壓，堆成貼著元件側面的圓角膠條，溢膠由擠出的體積換算。沒有算膠條回推的阻力、膠碰到旁邊零件或 PCB，所以壓合時間是偏快的估計。`
+      : '壓板是比膠大的透明平板：膠出了熱源邊緣仍夾在兩板之間、維持間隙厚度，適合和透明板實測比對；實際組裝的元件只有熱源大小，壓合會比這裡快。',
     `覆蓋與空洞來自平行板 Hele-Shaw 擠壓近似（冪律膏體 K ${Math.round(viscosity)} Pa·sⁿ、n ${+flowIndex.toFixed(2)}，與出膠用同一組流變；定力 ${o.pressKgf} kgf 壓到墊片）；${AIR_TEXT[o.airMode]}。未含壁滑、觸變、潤濕與指狀穿透，不能判定實際接觸或可靠度。`,
     '熱阻為一維估算：(間隙 ÷ 導熱率 + TDS 推算接觸熱阻) ÷ 濕潤面積；不含擴散熱阻與空洞周邊的橫向傳熱，只供方案相對比較。',
   ];
@@ -1448,11 +1762,21 @@ export function estimateCompression(run, options) {
   };
   if (o.airMode === 'compressible' && sq.press.sealed > 0)
     warnings.push(
-      `壓到墊片後膠壓消退，被壓縮的氣泡會回脹（降伏應力 ${yieldStress} Pa 只擋住一小部分）；靜置 ${o.settleTime} s ${sq.press.settled ? '內已大致穩定' : '時仍在回脹'}。透明板實測建議在壓好後 0 s、30 s、2 min、10 min 各拍一張比對。`,
+      `壓到墊片後膠壓消退，被壓縮的氣泡會回脹（降伏應力 ${yieldStress} Pa 只擋住一小部分）；靜置 ${o.settleTime} s ${sq.press.settled ? '內已大致穩定' : '時仍在回脹'}。用透明板實測時，建議在壓好後 0 s、30 s、2 min、10 min 各拍一張比對。`,
     );
+  if (fillet > Math.max(FILLET_NOTE, sq.gap * 1.001))
+    flag(`元件邊緣的膠條最高約 ${fillet.toFixed(1)} mm（從工件面算起）：元件側面比這矮時，膠會爬到元件上面。請和元件高度比對。`);
   if (sq.press.coarse)
     warnings.push('壓合步數超過上限，後段改以粗步長完成；覆蓋與夾氣仍有效，但壓合時間與壓合中的氣壓精度下降。');
-  if (sq.press.stalled === 'yield')
+  if (press.airHeld)
+    flag(
+      `膠圍住一大片空氣，壓合中最多撐住 ${Math.round(press.airShare * 100)}% 的壓合力${press.airTime >= 0.1 ? `（約 ${spanText(press.airTime)}）` : ''}：壓板要等空氣從膠最薄處（通常是起點與終點的接縫）衝出去才會繼續下降。衝破的時刻對膠量、接縫和網格的微小差異很敏感，壓合時間只能看數量級，覆蓋率約有 ±4 個百分點的變動。改用米字形可以避免封住大片空氣。`,
+    );
+  if (sq.press.stalled === 'yield' && press.airHeld)
+    flag(
+      `以 ${o.pressKgf} kgf 壓不到墊片：膠層停在約 ${bondLine.toFixed(3)} mm（目標 ${o.gap} mm）。膠的降伏應力 ${yieldStress} Pa（AI 初估）讓封住的空氣推不開膠牆，空氣和膠一起撐住了壓合力。熱阻以這個膠層厚度計算。`,
+    );
+  else if (sq.press.stalled === 'yield')
     flag(
       `以 ${o.pressKgf} kgf 壓不到墊片：膠層停在約 ${bondLine.toFixed(3)} mm（目標 ${o.gap} mm）。降伏應力 ${yieldStress} Pa 時，膠層越薄、攤得越大，要推動它所需的力越大（平板塑性極限 F ≈ 2τy/h × ∫ 到膠緣距離 dA），到這裡已等於壓合力。熱阻以這個膠層厚度計算；要壓到墊片需要更大的力。降伏應力為 AI 初估，請以透明板實測停住的厚度回推。`,
     );
@@ -1461,13 +1785,11 @@ export function estimateCompression(run, options) {
       `保壓 ${o.holdTime} s 時膠層還在 ${bondLine.toFixed(3)} mm（目標 ${o.gap} mm），壓合停在這裡：覆蓋、夾氣與熱阻都以這個厚度計算。實際持續施力時膠層會繼續變薄。`,
     );
   if (!sq.press.stalled && sq.press.time > 120) {
-    const t = sq.press.time;
-    const span = t < 600 ? `${t.toFixed(0)} s` : t < 7200 ? `${(t / 60).toFixed(0)} 分鐘` : `${(t / 3600).toFixed(1)} 小時`;
     flag(
-      `以 ${o.pressKgf} kgf 壓到墊片約需 ${span}：越接近墊片膠層越薄、膠流越慢，剪切變稀的膏體在低剪切率下黏度很高，最後一段最花時間。實際組裝時間內膠層可能停在比墊片厚的地方（熱阻變高）；要更薄需要更大的力或更長的保壓。壓合中的氣泡壓縮與最後的覆蓋仍以壓到墊片計算。`,
+      `以 ${o.pressKgf} kgf 壓到墊片約需 ${spanText(sq.press.time)}：越接近墊片膠層越薄、膠流越慢，剪切變稀的膏體在低剪切率下黏度很高，最後一段最花時間。實際組裝時間內膠層可能停在比墊片厚的地方（熱阻變高）；要更薄需要更大的力或更長的保壓。壓合中的氣泡壓縮與最後的覆蓋仍以壓到墊片計算。`,
     );
   }
-  if (o.airMode === 'compressible' && sq.press.sealed > 0)
+  if (o.airMode === 'compressible' && sq.press.sealed > 0 && !press.airHeld)
     warnings.push('氣泡在膠牆變薄處排出（吹破）的位置與時機受網格影響（指狀穿透未完整解析）；比較圖樣請使用相同網格，建議 ≤ 0.5 mm。');
   if (unresolved > 1e-9) warnings.push('部分膠量被夾氣區完全包圍而無法再推出，已保留在原位；局部膜厚可能高於間隙。');
   if (cellSize > o.cellSize * 1.001)
@@ -1499,7 +1821,10 @@ export function estimateCompression(run, options) {
 
   return {
     options: o,
-    grid: { originX, originY, cellSize, cols, rows, coverage, sourceFraction, voidMask, airFraction, frames: sq.frames, crest },
+    grid: { ...grid, coverage, sourceFraction, voidMask, airFraction, frames: sq.frames, crest },
+    // The outline of the heat source, how far the glue reaches beyond it at each point, and with a component plate
+    // how high the fillet stands there (mm).
+    edge: { points: edge.points, ...beyond },
     summary: {
       depositedMl,
       sourceAreaMm2: sourceArea,
@@ -1513,7 +1838,12 @@ export function estimateCompression(run, options) {
       conservationErrorMl: accounted / 1000 - depositedMl,
       unresolvedMl: unresolved / 1000,
       wetAreaMm2: wetArea,
-      squeezeOutMm: squeezeOut,
+      plate: o.plate,
+      // Reach beyond the source: inside it stays 95 % of the glue's outer edge (what the goals judge), and the farthest.
+      squeezeOutMm: overflow.within,
+      squeezeOutMaxMm: overflow.farthest,
+      squeezeOutShare: WITHIN,
+      filletHeightMm: fillet,
       voidCount: sourceVoids.length,
       voidAreaMm2: voidInSource,
       voidPercent: sourceArea > 0 ? (voidInSource / sourceArea) * 100 : 0,
@@ -1530,6 +1860,6 @@ export function estimateCompression(run, options) {
     warnings,
     issues,
     assumptions: 'engineering_assumption',
-    model: `hele_shaw_squeeze_v1.1_${o.airMode}`,
+    model: `hele_shaw_squeeze_v1.1_${o.airMode}${onPart ? '_component_plate' : ''}`,
   };
 }
