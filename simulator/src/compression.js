@@ -1744,7 +1744,7 @@ export function estimateCompression(run, options) {
 
   const AIR_TEXT = {
     compressible: '被膠包圍的空氣依 pV = 常數（等溫）壓縮與回脹，可隨膠流移動、在膠牆變薄時排出',
-    rigid: '被膠包圍的乾區凍結為不可變形的夾氣（v1.0 剛性牆）',
+    rigid: '被膠包圍的乾區凍結為不可變形的夾氣（剛性牆）',
     vent: '被膠包圍的空氣假設全部排出（覆蓋率上限）',
   };
   // `issues`: the warnings that call for a change of settings; the rest describe what the model leaves out.

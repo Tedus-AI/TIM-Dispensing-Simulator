@@ -138,6 +138,7 @@ export function readScenario(raw, registry, defaults, id) {
   metrics.rise = COUNT.ok(m.rise) ? m.rise : Infinity;
   metrics.pressTime = COUNT.ok(m.pressTime) ? m.pressTime : null;
   metrics.airMode = AIR_MODES.includes(m.airMode) ? m.airMode : null;
+  metrics.airHeld = m.airHeld === true; // not recorded before v3.4
   if (problems.length) return { scenario: null, problems };
   metrics.gapMm = s.heat.gap;
   metrics.plate = plateOf(s.heat);
@@ -178,7 +179,7 @@ export function readTolerance(raw, optimizer = null) {
   const dose = saved.version === TOLERANCE_VERSION ? saved.dose : ([saved.dose, optimizer?.tolerance].find((v) => share.ok(v) && v !== 0.1) ?? null);
   return readFields({ ...saved, dose }, { dose: number(0, 0.4, { orNull: true }), gap: number(0, 5, { orNull: true }) }, TOLERANCE_DEFAULTS, 'tolerance', []);
 }
-export const readDose = (raw, defaults) => readFields(raw, { value: number(0, 1e6), unit: oneOf('factor', 'ml', 'g'), knob: oneOf('drive', 'motion'), pointKnob: oneOf('drive', 'motion') }, defaults, 'dose', []);
+export const readDose = (raw, defaults) => readFields(raw, { value: number(0, 1e6), unit: oneOf('factor', 'ml', 'g'), knob: oneOf('drive', 'motion'), pointKnob: oneOf('drive', 'motion'), auto: { ok: (v) => typeof v === 'boolean', needs: '需為 true 或 false' } }, defaults, 'dose', []);
 export const readSpeed = (raw) => readFields(raw, { ratio: number(0.25, 6), runs: number(0, 1e9) }, { ratio: 1, runs: 0 }, 'speed', []);
 export function readOptimizer(raw) {
   const fields = {

@@ -59,6 +59,35 @@ export function compute(type, payload, progress) {
     }, 30),
   );
 }
+/** Whether this browser runs the background workers. */
+export const canCompute = () => worker !== null;
+// The squeeze that follows every change of the settings has a worker of its own: a newer one replaces it at once,
+// whatever the shared worker is doing.
+let follower = null;
+/** Run a job on the follower worker; `cancel()` stops it (its promise is then never settled). */
+export function follow(type, payload, progress) {
+  if (!canCompute()) return { promise: compute(type, payload, progress), cancel() {} };
+  follower ??= new Worker(new URL('../compute-worker.js', import.meta.url), { type: 'module' });
+  const w = follower;
+  const drop = () => {
+    w.terminate();
+    if (follower === w) follower = null;
+  };
+  const promise = new Promise((resolve, reject) => {
+    w.onmessage = ({ data }) => {
+      if (data.progress !== undefined) return progress?.(data.progress, data.label);
+      if (data.ok) resolve(data.result);
+      else reject(new Error(data.error));
+    };
+    w.onerror = (e) => {
+      e.preventDefault?.();
+      drop();
+      reject(new Error('背景計算失敗'));
+    };
+  });
+  w.postMessage({ id: 0, type, payload });
+  return { promise, cancel: drop };
+}
 // Robust settings search for the current path: a dose window that holds under ±tolerance, the dose set
 // through the drive (motion fallback) or through the motion, and for a pattern also its pitch, inset and
 // (optionally) the nozzle. A line or a dot has no pattern geometry, so only its dose is searched. The search

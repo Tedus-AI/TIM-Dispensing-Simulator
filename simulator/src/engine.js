@@ -3,7 +3,7 @@ import { motionProfile, timeAtDistance, planPolylineMotion } from './motion.js';
 import { withUpdates } from './parameters.js';
 
 export { motionProfile, timeAtDistance };
-export const VERSION = '3.3.2';
+export const VERSION = '3.4.0';
 export const LABEL = '工程假設／未經實機校準';
 export const BEAD_SIDES = 32;
 
@@ -15,7 +15,7 @@ export const ENDING_DEFAULT = {
   value: 0,
   unit: 'mm',
   evidence: 'engineering_assumption',
-  basis: `預設 0：到終點才關膠，不提前（v3.1 起；v0.2–v3.0 的預設為 ${SHUTOFF_COMPARISON} mm）。收尾頁保留「比較值 ${SHUTOFF_COMPARISON} mm」：以 100 mm 路徑、100 mm/s、500 mm/s² 計約提前 200 ms 關膠，是 AI 初始比較值，不是原廠配方；速度或路徑改變後提前時間也會改變。`,
+  basis: `預設 0：到終點才關膠，不提前。收尾頁保留「比較值 ${SHUTOFF_COMPARISON} mm」：以 100 mm 路徑、100 mm/s、500 mm/s² 計約提前 200 ms 關膠，是 AI 初始比較值，不是原廠配方；速度或路徑改變後提前時間也會改變。`,
   source_refs: ['16_收尾積膠原因與影片比對.md'],
 };
 
@@ -45,7 +45,7 @@ export const CORNER_DEFAULTS = [
     value: 'junction',
     unit: '',
     evidence: 'engineering_assumption',
-    basis: '多段路徑在轉角依 junction deviation 規則降速（CNC 韌體常見作法）；可切回 v0.7「整條弧長單一加減速、轉角不減速」作對照。不是特定機台控制器。',
+    basis: '多段路徑在轉角依 junction deviation 規則降速（CNC 韌體常見作法）；可切換成「整條弧長單一加減速、轉角不減速」作對照。不是特定機台控制器。',
     source_refs: ['22_v1.0接手全面修正與驗證.md'],
   },
   {
@@ -869,7 +869,7 @@ export function simulate(input) {
           `圓弧段受向心加速度限制（v² ÷ 半徑 ≤ 加速度 ${c.acceleration} mm/s²）：最低降到 ${motionSummary.curveSlowest.toFixed(1)} mm/s，設定速度 ${c.speed} mm/s 在這個半徑上達不到；圓弧上每 mm 的膠量會比直線段多。要更快需要更高的加速度或更大的圓。`,
         );
     }
-    else warnings.push('圖樣使用整條路徑的弧長加減速，轉角不減速（v0.7 對照）；不是機台運動控制器或真實轉角積膠預測。');
+    else warnings.push('圖樣使用整條路徑的弧長加減速，轉角不減速；不是機台運動控制器或真實轉角積膠預測。');
     if (bins < requestedBins) warnings.push('為避免記憶體不足，沿路徑的沉積取樣已放粗；局部精度下降。');
   } else if (
     (c.mode === 'line' ? (c.lineLength + c.diameter) / 2 : maxWidth / 2) + Math.abs(c.offsetX) > c.width / 2 ||

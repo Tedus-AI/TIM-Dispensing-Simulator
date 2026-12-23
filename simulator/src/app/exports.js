@@ -11,10 +11,11 @@ import { stackedBead } from '../stacking.js';
 import { buildReport } from '../ui/report.js';
 import { PATTERN_NAMES } from '../ui/template.js';
 import { PLATE_NAMES } from '../ui/verdicts.js';
-import { $, toast } from './dom.js';
+import { toast } from './dom.js';
 import { doseTargetMl, requiredMl } from './dose.js';
+import { pressReady } from './press.js';
 import { describe } from './run.js';
-import { scene } from './stage.js';
+import { scene, viewLabel } from './stage.js';
 import { AIR_MODE_NAMES, S } from './state.js';
 import { toleranceView } from './tolerance.js';
 
@@ -62,13 +63,17 @@ export function exportRecord() {
     motion: S.run.motion,
     goals: S.goals,
     toleranceCheck: toleranceView(),
-    compression: S.press && !S.press.stale ? { settings: S.press.settings, summary: S.press.result.summary, voids: S.press.result.voids.slice(0, 50), warnings: S.press.result.warnings, baseline: S.pressBaseline } : null,
+    compression: S.press && !S.press.stale && !S.press.coarse ? { settings: S.press.settings, summary: S.press.result.summary, voids: S.press.result.voids.slice(0, 50), warnings: S.press.result.warnings, baseline: S.pressBaseline } : null,
     baseline: S.baseline ? { config: S.baseline.config, summary: S.baseline.summary } : null,
     view: { mode: scene.mode, projection: scene.projection, isoCorner: scene.isoCorner, freeOrbit: scene.freeOrbit, time: S.frame.t, cameraPosition: scene.camera.position.toArray(), cameraTarget: scene.controls.target.toArray() },
     note: '工件檔案不內嵌，僅保存名稱與雜湊；重新載入需原檔。',
   };
 }
-export function exportCsv() {
+export async function exportConfig() {
+  if (await pressReady('算完壓合後匯出…')) download(JSON.stringify(exportRecord(), null, 2), 'TIM_工程假設_試驗配置.json', 'application/json');
+}
+export async function exportCsv() {
+  if (!(await pressReady('算完壓合後匯出…'))) return;
   const cols = [
     ['t', 'time_s'],
     ['command', 'command_0_1'],
@@ -104,8 +109,9 @@ export function exportCsv() {
   download('﻿' + lines.join('\r\n'), 'TIM_未校準_試驗結果.csv', 'text/csv;charset=utf-8');
 }
 // One self-contained HTML page (print it to PDF): settings, results, press, tolerance check and the 3D view.
-export function exportReport() {
-  const pressed = S.press && !S.press.stale ? S.press : null;
+export async function exportReport() {
+  if (!(await pressReady('算完壓合後匯出報告…'))) return;
+  const pressed = S.press;
   const html = buildReport({
     version: VERSION,
     label: LABEL,
@@ -117,13 +123,14 @@ export function exportReport() {
     required: requiredMl(),
     bead: beadMatch(S.run),
     stack: stackedBead(S.run),
-    press: pressed ? pressed.result : null,
+    press: pressed.result,
     tolerance: toleranceView(),
-    judgement: pressed ? judge(metricsOf(S.run, pressed.result), S.goals) : null,
+    judgement: judge(metricsOf(S.run, pressed.result), S.goals),
     goals: S.goals,
     rheology: squeezeRheology(S.config, S.heat),
     image: scene.screenshot(),
-    viewLabel: $('#view-label').textContent,
+    viewLabel: viewLabel(),
+    pressedView: S.stage === 'press',
     describe: describe(S.config, S.heat),
     patternName: S.config.mode === 'pattern' ? PATTERN_NAMES[S.pattern.pattern] : S.config.mode === 'line' ? '直線' : '單點',
     airModeName: AIR_MODE_NAMES[S.heat.airMode],
@@ -148,11 +155,12 @@ export async function exportImage() {
   ctx.font = '15px sans-serif';
   ctx.fillStyle = '#4f5157';
   ctx.fillText(`${describe(S.config, S.heat)} · t=${S.frame.t.toFixed(3)} s · 沉積 ${S.run.summary.deposited.toFixed(4)} mL`, 24, im.height + 60);
-  const p = S.press?.result.summary;
+  const p = S.press && !S.press.stale ? S.press.result.summary : null;
+  const pressed = S.stage === 'press';
   ctx.fillText(
     p ? `壓合估算（${PLATE_NAMES[p.plate]}）：覆蓋 ${p.coveredPercent.toFixed(1)}% · 夾氣 ${p.voidCount} 處 ${p.voidAreaMm2.toFixed(1)} mm² · 溫升 ${p.thermal.rise.toFixed(2)} °C（未校準）` : '工件沉積與離面後出膠分帳；虛線為針尖路徑，非膠絲。mm 真實比例。',
     24,
     im.height + 86,
   );
-  cv.toBlob((b) => download(b, p ? 'TIM_未校準_壓合畫面.png' : 'TIM_未校準_點膠畫面.png', 'image/png'));
+  cv.toBlob((b) => download(b, pressed ? 'TIM_未校準_壓合畫面.png' : 'TIM_未校準_點膠畫面.png', 'image/png'));
 }

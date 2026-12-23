@@ -14,9 +14,10 @@ import { S } from './state.js';
 export const goalControls = () => {
   const g = S.goals;
   const field = (key, label, unit, attrs, note = '') => `<label>${label}${note ? tip(note) : ''} <input type="number" data-goal="${key}" value="${esc(g[key] ?? '')}" step="any" ${attrs}> ${unit}</label>`;
-  return `<div class="goal-controls">${field('coverage', '覆蓋率目標', '%', 'min="50" max="100"')}${field('overflow', '溢膠上限', 'mm', 'min="0" max="50"', OVERFLOW_TEXT)}${field('rise', '溫升上限', '°C', 'min="0.01" max="1000" placeholder="不限"', '膠層這一段的溫升（膠層厚度、覆蓋與接觸熱阻，乘上元件功耗），不含散熱器與環境。留空＝不限。')}${field('pressTime', '壓合時間上限', 's', 'min="1" max="86400" placeholder="不限"', '上板從接觸膠到碰到墊片所花的時間。間隙越薄、膠越多，最後一段越慢，可能要好幾個小時。留空＝不限。\n和壓合頁的「保壓時間上限」不同：那個是壓到時間就停，膠層會停在比較厚的地方；這裡是只接受來得及壓到墊片的設定。')}${tip('達標＝覆蓋 ≥ 目標、溢膠 ≤ 上限、膠層壓到墊片（等於設定的間隙），有填溫升與壓合時間上限時也要符合。改了目標，所有判定會立刻重算。\n達標者膠量越少排越前；未達標者依差距排序：覆蓋差 5% 約等於溢膠多 1 mm，也約等於膠層、溫升或壓合時間超出 20%。')}</div>`;
+  return `<div class="goal-controls">${field('coverage', '覆蓋率目標', '%', 'min="50" max="100"')}${field('overflow', '溢膠上限', 'mm', 'min="0" max="50"', OVERFLOW_TEXT)}${field('rise', '溫升上限', '°C', 'min="0.01" max="1000" placeholder="不限"', '膠層這一段的溫升（膠層厚度、覆蓋與接觸熱阻，乘上元件功耗），不含散熱器與環境。留空＝不限。')}${field('pressTime', '壓合時間上限', 's', 'min="1" max="86400" placeholder="不限"', '上板從接觸膠到碰到墊片所花的時間。間隙越薄、膠越多，最後一段越慢，可能要好幾個小時。留空＝不限。\n和壓合頁的「保壓時間上限」不同：那個是壓到時間就停，膠層會停在比較厚的地方；這裡是只接受來得及壓到墊片的設定。')}${goalsTip()}</div>`;
 };
-const UNKNOWN_SEAT_NOTE = '這個情境是舊版存的，沒有記錄膠層有沒有壓到墊片，也無法從溫升反推，所以不能算達標。請「載入」後重新模擬壓合，再存一次。';
+export const goalsTip = () => tip('達標＝覆蓋 ≥ 目標、溢膠 ≤ 上限、膠層壓到墊片（等於設定的間隙），有填溫升與壓合時間上限時也要符合。改了目標，所有判定會立刻重算。\n達標者膠量越少排越前；未達標者依差距排序：覆蓋差 5% 約等於溢膠多 1 mm，也約等於膠層、溫升或壓合時間超出 20%。');
+const UNKNOWN_SEAT_NOTE = '這個情境是舊版存的，沒有記錄膠層有沒有壓到墊片，也無法從溫升反推，所以不能算達標。請「載入」後再存一次。';
 export function verdict(m) {
   const j = judge(m, S.goals);
   if (j.pass) return '<span class="ok-badge">達標</span>';
@@ -35,16 +36,22 @@ export function verdict(m) {
 let pointerIsDown = false;
 document.addEventListener('pointerdown', () => (pointerIsDown = true), true);
 for (const type of ['pointerup', 'pointercancel']) document.addEventListener(type, () => (pointerIsDown = false), true);
-const sameField = (el) => (el.id ? `#${CSS.escape(el.id)}` : `${el.tagName.toLowerCase()}${[...el.attributes].filter((a) => a.name.startsWith('data-') && a.name !== 'data-tip').map((a) => `[${a.name}="${CSS.escape(a.value)}"]`).join('')}`);
+const sameField = (root, el) => {
+  if (el.id) return () => document.getElementById(el.id);
+  const data = [...el.attributes].filter((a) => a.name.startsWith('data-') && a.name !== 'data-tip').map((a) => `[${a.name}="${CSS.escape(a.value)}"]`);
+  const kind = el.tagName.toLowerCase() + data.join('');
+  const at = [...root.querySelectorAll(kind)].indexOf(el);
+  return () => root.querySelectorAll(kind)[at];
+};
 export function renderLater(root, render) {
   const go = () => {
     const active = root.contains(document.activeElement) ? document.activeElement : null;
-    const key = active && active !== root ? sameField(active) : null;
+    const same = active && active !== root ? sameField(root, active) : null;
     const scrollers = [];
     for (let el = root; el; el = el.parentElement) if (el.scrollTop || el.scrollLeft) scrollers.push([el, el.scrollTop, el.scrollLeft]);
     render();
     for (const [el, top, left] of scrollers) Object.assign(el, { scrollTop: top, scrollLeft: left });
-    if (key && !active.isConnected) root.querySelector(key)?.focus({ preventScroll: true });
+    if (same && !active.isConnected) same()?.focus({ preventScroll: true });
   };
   if (pointerIsDown) document.addEventListener('pointerup', () => setTimeout(go), { once: true });
   else setTimeout(go);
@@ -86,4 +93,4 @@ export function settingsText(x) {
 }
 /** Second line under an overflow value: the farthest point, or what an old scenario's value stands for. */
 export const farthestText = (m) =>
-  Number.isFinite(m.squeezeOutMaxMm) ? `<small class="far">最遠 ${fmt(m.squeezeOutMaxMm, 1)}</small>` : `<small class="far warn" tabindex="0" data-tip="這個情境是 v3.2 以前存的，溢出記的是最遠一格的距離，會比現在的算法（95% 的溢膠邊緣以內）大一點。要照新算法比較，請「載入」後重新模擬壓合再存一次。">舊算法</small>`;
+  Number.isFinite(m.squeezeOutMaxMm) ? `<small class="far">最遠 ${fmt(m.squeezeOutMaxMm, 1)}</small>` : `<small class="far warn" tabindex="0" data-tip="這個情境是舊版存的，溢膠記的是最遠一格的距離，會比現在的算法（95% 的溢膠邊緣以內）大一點。要照新算法比較，請「載入」後再存一次。">舊算法</small>`;

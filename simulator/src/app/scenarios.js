@@ -5,15 +5,15 @@ import { judge, metricsOf, rank } from '../optimize.js';
 import { plateOf } from '../overflow.js';
 import { readScenario } from '../settings-check.js';
 import { ICONS } from '../ui/template.js';
-import { goalsText, missedAll, OVERFLOW_TEXT, PLATE_NAMES, pressTimeText, thicknessText } from '../ui/verdicts.js';
-import { $, beginBusy, busyProgress, endBusy, esc, fmt, tip, toast } from './dom.js';
+import { AIR_HELD_NOTE, goalsText, missedAll, OVERFLOW_TEXT, PLATE_NAMES, pressTimeOf, thicknessText } from '../ui/verdicts.js';
+import { $, esc, fmt, tip, toast } from './dom.js';
 import { readJson, store } from './storage.js';
 import { download } from './exports.js';
 import { bindGoals, farthestText, goalControls, settingsText, verdict } from './goals.js';
 import { openOptimize } from './optimizer.js';
+import { pressReady } from './press.js';
 import { applySettings, settingDefaults } from './run.js';
 import { S } from './state.js';
-import { CANCELLED, compute, resetWorker, slimRun } from './worker.js';
 
 /** Write the list to the browser; returns whether it was kept. The count turns amber while it is not. */
 function persistScenarios() {
@@ -56,22 +56,9 @@ export function addScenario(entry) {
   if ($('#scenarios-dialog').open) renderScenarios();
 }
 export async function saveScenario() {
-  let metrics;
+  if (!(await pressReady('算完壓合後存成情境…'))) return;
   const heat = { ...S.heat };
-  const run = S.run;
-  if (S.press && !S.press.stale) metrics = metricsOf(run, S.press.result);
-  else {
-    if (S.busy) return;
-    beginBusy('計算壓合後存成情境…', { cancel: () => resetWorker(new Error(CANCELLED)) });
-    try {
-      metrics = metricsOf(run, await compute('compress', { run: slimRun(run), heat, frames: 0 }, (p) => busyProgress(p)));
-    } catch (e) {
-      return e.message === CANCELLED ? toast('已取消') : toast(`壓合估算失敗：${e.message}`, 'error');
-    } finally {
-      endBusy();
-    }
-    if (run !== S.run || JSON.stringify(heat) !== JSON.stringify(S.heat)) return toast('計算期間設定已變更，請再存一次');
-  }
+  const metrics = metricsOf(S.run, S.press.result);
   addScenario({ config: structuredClone(S.config), heat, pattern: { ...S.pattern }, metrics, source: '手動設定' });
 }
 function loadScenario(x) {
@@ -96,20 +83,20 @@ function renderScenarios() {
   body.innerHTML = `${goalControls()}
   ${S.scenariosSaved ? '' : `<p class="note warn-note" id="scen-unsaved">這份清單沒有存進瀏覽器：${UNSAVED_TEXT}。重新整理或關閉分頁就會消失，請先用下方「匯出 JSON」備份；刪除不需要的情境也可能騰出空間。</p>`}
   ${unread ? `<p class="note warn-note">另有 ${unread} 個情境的資料不完整，無法列出；原始資料仍留在瀏覽器裡。</p>` : ''}
-  ${mixed ? '<p class="note warn-note" id="scen-mixed">清單裡同時有「實際組裝」和「透明板測試」的情境：同樣的設定，透明板的溢出會大很多、壓合也比較久，兩種之間不要直接比溢出和壓合時間。要換算法請「載入」後到壓合頁改「加壓板」，再存一次。</p>' : ''}
+  ${mixed ? '<p class="note warn-note" id="scen-mixed">清單裡同時有「實際組裝」和「透明板測試」的情境：同樣的設定，透明板的溢膠會大很多、壓合也比較久，兩種之間不要直接比溢膠和壓合時間。要換算法請「載入」後到「壓合」分頁改「加壓板」，再存一次。</p>' : ''}
   ${
     list.length
-      ? `<div class="table-scroll"><table class="cmp scen"><thead><tr><th>#</th><th>情境</th><th>判定${tip(`依上方目標判定：${goalsText(S.goals)}。\n綠色數字為各欄最佳值；第一列加框代表依目標排序的最佳情境（達標者膠量越少越前，未達標者依差距排序）。夾氣與覆蓋來自未校準的模型，僅供相對比較。`)}</th>${th('膠量', 'mL（×需求）')}${th('覆蓋', '%')}<th>溢出${tip(OVERFLOW_TEXT)}<br><small>mm</small></th>${th('膠層', 'mm')}${th('溫升', '°C')}${th('夾氣', '處 / mm²')}${th('壓合')}${th('動作', 's')}<th></th></tr></thead><tbody>
+      ? `<div class="table-scroll"><table class="cmp scen"><thead><tr><th>情境</th><th>判定${tip(`依上方目標判定：${goalsText(S.goals)}。\n達標的排前面，膠量越少越前；未達標的依差距排。綠色數字是各欄最好的值。`)}</th>${th('膠量', 'mL')}${th('覆蓋率', '%')}<th>溢膠${tip(OVERFLOW_TEXT)}<br><small>mm</small></th>${th('膠層', 'mm')}${th('溫升', '°C')}${th('壓合時間')}<th></th></tr></thead><tbody>
       ${order
         .map((x, i) => {
           const m = x.metrics;
           const j = judge(m, S.goals);
-          return `<tr class="${i === 0 && j.pass ? 'top' : ''}"><td>${i + 1}</td><td class="scen-name"><input value="${esc(x.name)}" data-rename="${esc(x.id)}" aria-label="情境名稱"><small>${esc(settingsText(x))}</small><small class="muted">${esc(x.source || '')} · ${esc(new Date(x.savedAt).toLocaleString())}</small></td><td>${verdict(m)}</td><td class="${mark(m.depositedMl, b.dep)}">${fmt(m.depositedMl, 3)} <small>(${fmt(m.volumeRatio, 2)}×)</small></td><td class="${mark(m.coveredPercent, b.cover)}">${fmt(m.coveredPercent, 1)}</td><td class="${mark(m.squeezeOutMm, b.out)}">${fmt(m.squeezeOutMm, 1)}${farthestText(m)}</td><td class="${j.seated ? '' : 'warn'}">${thicknessText(m.bondLineMm)}</td><td class="${j.hot > 1e-9 ? 'warn' : mark(m.rise, b.rise)}">${fmt(m.rise, 2)}</td><td class="${m.voidCount ? 'bad' : ''}">${fmt(m.voidCount, 0)} / ${fmt(m.voidAreaMm2, 1)}</td><td class="${j.slow > 1e-9 ? 'warn' : ''}">${pressTimeText(m.pressTime)}</td><td>${fmt(m.cycle, 2)}</td><td class="row-actions"><button class="chip-btn" data-load="${esc(x.id)}">載入</button><button class="chip-btn" data-remove="${esc(x.id)}">刪除</button></td></tr>`;
+          return `<tr class="${i === 0 && j.pass ? 'top' : ''}"><td class="scen-name"><input value="${esc(x.name)}" data-rename="${esc(x.id)}" aria-label="情境名稱"><small>${esc(settingsText(x))}</small><small>${esc(x.source || '')} · ${esc(new Date(x.savedAt).toLocaleString())}</small></td><td>${verdict(m)}</td><td class="${mark(m.depositedMl, b.dep)}">${fmt(m.depositedMl, m.depositedMl < 0.1 ? 4 : 3)}<small>需求的 ${fmt(m.volumeRatio, 2)}×</small></td><td class="${j.short > 1e-9 ? 'warn' : mark(m.coveredPercent, b.cover)}">${fmt(m.coveredPercent, 1)}${m.voidCount ? `<small>夾氣 ${fmt(m.voidCount, 0)} 處</small>` : ''}</td><td class="${j.over > 1e-9 ? 'warn' : mark(m.squeezeOutMm, b.out)}">${fmt(m.squeezeOutMm, 1)}${farthestText(m)}</td><td class="${j.seated ? '' : 'warn'}">${thicknessText(m.bondLineMm)}</td><td class="${j.hot > 1e-9 ? 'warn' : mark(m.rise, b.rise)}">${fmt(m.rise, 2)}</td><td class="${j.slow > 1e-9 ? 'warn' : ''}">${pressTimeOf(m)}<small>點膠 ${fmt(m.cycle, 1)} s</small></td><td><div class="row-actions"><button class="chip-btn" data-load="${esc(x.id)}">載入</button><button class="chip-btn" data-remove="${esc(x.id)}">刪除</button></div></td></tr>`;
         })
         .join('')}
       </tbody></table></div>
-`
-      : `<div class="empty"><p>還沒有情境。調好一組參數後，在右側結果卡按「存成情境」（未壓合會自動先壓合），或在「自動最佳化」結果中存入。</p></div>`
+      ${list.some((x) => x.metrics.airHeld) ? `<p class="note">${AIR_HELD_NOTE}</p>` : ''}`
+      : `<div class="empty"><p>還沒有情境。調好一組設定後，按右欄的「存成情境」，或在「自動最佳化」的結果裡存入。</p></div>`
   }
   <div class="scen-tools">${tip('情境存在這台電腦的瀏覽器中；可匯出 JSON 帶到其他電腦再匯入，或匯出 CSV 到試算表。')}<button class="chip-btn" id="scen-csv" ${list.length ? '' : 'disabled'}>${ICONS.download}匯出 CSV</button><button class="chip-btn" id="scen-export" ${list.length ? '' : 'disabled'}>${ICONS.download}匯出 JSON</button><label class="chip-btn">匯入 JSON<input type="file" id="scen-import" accept=".json,application/json" hidden></label><button class="chip-btn danger" id="scen-clear" ${list.length ? '' : 'disabled'}>清除全部</button></div>`;
   bindGoals(body, renderScenarios);
@@ -136,7 +123,7 @@ $('#scenarios-body').addEventListener('click', (e) => {
   }
   if (el.id === 'scen-export') return download(JSON.stringify({ application: 'TIM Dispensing Lab', version: VERSION, goals: S.goals, scenarios: S.scenarios }, null, 2), 'TIM_情境.json', 'application/json');
   if (el.id === 'scen-csv') {
-    const cols = ['排名', '情境', '判定', '未達標項目', '膠量 mL', '需求倍數', '覆蓋 %', '溢出 mm（95% 周長以內）', '溢出最遠 mm', '加壓板', '膠層 mm', '目標間隙 mm', '溫升 °C', '夾氣 處', '夾氣 mm²', '壓合時間 s', '動作 s', '設定', '來源', '判定用的目標'];
+    const cols = ['排名', '情境', '判定', '未達標項目', '膠量 mL', '需求倍數', '覆蓋 %', '溢膠 mm（95% 周長以內）', '溢膠最遠 mm', '加壓板', '膠層 mm', '目標間隙 mm', '溫升 °C', '夾氣 處', '夾氣 mm²', '壓合時間 s', '壓合時間只看數量級', '動作 s', '設定', '來源', '判定用的目標'];
     const order = rank(S.scenarios.map((x) => ({ ...x.metrics, id: x.id })), S.goals).map((m) => S.scenarios.find((x) => x.id === m.id));
     // A name that starts like a formula must stay text in a spreadsheet.
     const quote = (v) => `"${(typeof v === 'string' && /^[=+\-@\t]/.test(v) && !Number.isFinite(Number(v)) ? `'${v}` : String(v)).replaceAll('"', '""')}"`;
@@ -144,7 +131,7 @@ $('#scenarios-body').addEventListener('click', (e) => {
     const rows = order.map((x, i) => {
       const m = x.metrics;
       const j = judge(m, S.goals);
-      return [i + 1, x.name, j.pass ? '達標' : '未達標', j.pass ? '' : missedAll(j), cell(m.depositedMl, 4), cell(m.volumeRatio, 3), cell(m.coveredPercent, 2), ...(Number.isFinite(m.squeezeOutMaxMm) ? [cell(m.squeezeOutMm, 2), cell(m.squeezeOutMaxMm, 2)] : ['', cell(m.squeezeOutMm, 2)]), PLATE_NAMES[plateOf(x.heat)], cell(m.bondLineMm, 4), cell(m.gapMm, 4), cell(m.rise, 3), m.voidCount, cell(m.voidAreaMm2, 2), cell(m.pressTime, 1), cell(m.cycle, 3), settingsText(x), x.source || '', goalsText(S.goals)];
+      return [i + 1, x.name, j.pass ? '達標' : '未達標', j.pass ? '' : missedAll(j), cell(m.depositedMl, 4), cell(m.volumeRatio, 3), cell(m.coveredPercent, 2), ...(Number.isFinite(m.squeezeOutMaxMm) ? [cell(m.squeezeOutMm, 2), cell(m.squeezeOutMaxMm, 2)] : ['', cell(m.squeezeOutMm, 2)]), PLATE_NAMES[plateOf(x.heat)], cell(m.bondLineMm, 4), cell(m.gapMm, 4), cell(m.rise, 3), m.voidCount, cell(m.voidAreaMm2, 2), cell(m.pressTime, 1), m.airHeld ? '是' : '', cell(m.cycle, 3), settingsText(x), x.source || '', goalsText(S.goals)];
     });
     return download(`﻿${[cols, ...rows].map((r) => r.map(quote).join(',')).join('\n')}`, 'TIM_情境比較.csv', 'text/csv');
   }
@@ -178,4 +165,4 @@ $('#scenarios-body').addEventListener('change', async (e) => {
     renderScenarios();
   }
 });
-export const METRIC_KEYS = ['depositedMl', 'requiredMl', 'volumeRatio', 'coveredPercent', 'squeezeOutMm', 'squeezeOutMaxMm', 'voidCount', 'voidAreaMm2', 'rise', 'cycle', 'pressTime', 'airMode', 'plate', 'bondLineMm', 'gapMm', 'stalled'];
+export const METRIC_KEYS = ['depositedMl', 'requiredMl', 'volumeRatio', 'coveredPercent', 'squeezeOutMm', 'squeezeOutMaxMm', 'voidCount', 'voidAreaMm2', 'rise', 'cycle', 'pressTime', 'airHeld', 'airMode', 'plate', 'bondLineMm', 'gapMm', 'stalled'];

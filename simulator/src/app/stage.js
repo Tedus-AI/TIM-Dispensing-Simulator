@@ -1,11 +1,12 @@
-// Centre column: the 3D scene, its views and overlays, playback, the time chart and the maximised mode.
+// Centre column: the 3D scene, its views and layers, playback, the time chart and the maximised mode.
 import { frameAt } from '../engine.js';
 import { DispenseScene, VIEW_LABELS } from '../scene.js';
 import { CHARTS, drawChart, moveCursor } from '../ui/chart.js';
 import { ICONS } from '../ui/template.js';
 import { $, $$, fmt, theme } from './dom.js';
 import { store } from './storage.js';
-import { exitPress, runPress } from './press.js';
+import { showStage } from './press.js';
+import { renderLedger } from './results.js';
 import { S } from './state.js';
 
 export let scene;
@@ -20,10 +21,18 @@ try {
     },
     onView: () => cameraLabels(),
   });
+  scene.mode = 'whole'; // the machine is what the page opens on
   scene.setTheme(theme);
 } catch (e) {
   $('#viewport').innerHTML = '<div class="webgl-error">無法啟動 3D 顯示，請使用啟用硬體加速的桌面瀏覽器。</div>';
   throw e;
+}
+/** Go to a moment of the dispensing run; from the pressed glue this returns to the machine. */
+function seek(t) {
+  showStage('machine');
+  S.playing = false;
+  S.time = Math.max(0, Math.min(S.run.duration, t));
+  renderState();
 }
 export function renderMarks() {
   const run = S.run;
@@ -34,39 +43,31 @@ export function renderMarks() {
     ['lift', e.liftStart, '抬針'],
     ['exit', e.motionEnd, '退離'],
   ]
-    .map(([k, t, label]) => `<button class="mark ${k}" style="left:${(t / run.duration) * 100}%" data-seek="${t}" title="${label} ${fmt(t, 3)} s"><span>${label}</span></button>`)
+    .map(([k, t, label]) => `<button class="mark ${k}" style="left:${(t / run.duration) * 100}%" data-seek="${t}" title="${label} ${fmt(t, 3)} s" aria-label="跳到${label}"></button>`)
     .join('');
 }
 $('#marks').addEventListener('click', (e) => {
   const b = e.target.closest('[data-seek]');
-  if (!b) return;
-  exitPress();
-  S.playing = false;
-  S.time = Math.min(S.run.duration, Number(b.dataset.seek) + 1e-6);
-  renderState();
+  if (b) seek(Number(b.dataset.seek) + 1e-6);
 });
 export function renderChart() {
-  S.chart = drawChart($('#chart'), S.run, S.chartType, S.time, S.baseline?.run && S.baseline.run.frames ? S.baseline.run : null);
-  $('#chart-unit').textContent = CHARTS[S.chartType].unit;
-  $('#legend-command').hidden = S.chartType !== 'q';
-  $('#legend-base').hidden = !S.baseline;
+  if (!S.run || !$('#chart').clientWidth) return; // hidden while the stage is maximised
+  S.chart = drawChart($('#chart'), S.run, S.chartType, S.time, S.baseline?.run?.frames ? S.baseline.run : null);
 }
-$$('[data-chart]').forEach((b) =>
-  b.addEventListener('click', () => {
-    S.chartType = b.dataset.chart;
-    $$('[data-chart]').forEach((x) => x.classList.toggle('active', x === b));
-    renderChart();
-  }),
-);
+new ResizeObserver(() => renderChart()).observe($('#chart'));
+$('#chart-type').onchange = (e) => {
+  S.chartType = e.target.value;
+  renderChart();
+};
 // Hover: the value of the curve under the pointer (and what the machine was doing then).
 $('#chart').addEventListener('pointermove', (e) => {
-  const r = $('#chart').getBoundingClientRect();
-  const t = Math.max(0, Math.min(S.run.duration, S.chart.toTime(((e.clientX - r.left) / r.width) * 1000)));
+  if (!S.chart) return;
+  const t = Math.max(0, Math.min(S.run.duration, S.chart.toTime(e.clientX - $('#chart').getBoundingClientRect().left)));
   const f = frameAt(S.run, t);
   const spec = CHARTS[S.chartType];
   const out = $('#chart-readout');
   out.hidden = false;
-  out.textContent = `t ${fmt(f.t, 2)} s　${spec.label} ${fmt(f[spec.key], spec.digits)} ${spec.unit}　${f.phase}`;
+  out.textContent = `${fmt(f.t, 2)} s · ${fmt(f[spec.key], spec.digits)} ${spec.unit} · ${f.phase}`;
   const line = $('#chart-hover');
   if (line) {
     const x = S.chart.x(t);
@@ -80,41 +81,22 @@ $('#chart').addEventListener('pointerleave', () => {
   const line = $('#chart-hover');
   if (line) line.style.display = 'none';
 });
-$('#chart').addEventListener('click', (e) => {
-  const r = $('#chart').getBoundingClientRect();
-  const t = S.chart.toTime(((e.clientX - r.left) / r.width) * 1000);
-  exitPress();
-  S.playing = false;
-  S.time = Math.max(0, Math.min(S.run.duration, t));
-  renderState();
-});
+$('#chart').addEventListener('click', (e) => S.chart && seek(S.chart.toTime(e.clientX - $('#chart').getBoundingClientRect().left)));
 export function renderState() {
   const run = S.run;
   const f = (S.frame = frameAt(run, S.time));
-  if (!S.press) scene.update(f);
-  $('#hud-t').textContent = fmt(f.t, 3);
-  $('#hud-out').textContent = fmt(f.output, 3);
-  $('#hud-q').textContent = fmt(f.q, 3);
-  $('#hud-xyz').textContent = `${fmt(f.x, 1)}, ${fmt(f.y, 1)}, ${fmt(f.z, 1)}`;
-  const set = (id, text) => {
-    const el = document.getElementById(id);
-    if (el) el.textContent = text;
-  };
-  set('led-t', `t = ${fmt(f.t, 3)} s`);
-  set('led-xyz', `${fmt(f.x, 1)} / ${fmt(f.y, 1)} / ${fmt(f.z, 2)} mm`);
-  set('led-v', `${fmt(f.speed, 1)} mm/s`);
-  set('led-rem', `${fmt(f.remaining, 3)} mL`);
-  set('led-dep', `${fmt(f.deposited, 5)} mL`);
-  set('led-off', `${fmt(f.offSurface * 1000, 2)} µL`);
-  set('led-pend', `${fmt(f.pending * 1000, 2)} / ${fmt(f.recovered * 1000, 2)} µL`);
-  set('led-fixed', `${fmt(f.fixed, 3)} mL`);
-  set('led-bal', `${f.balance.toExponential(1)} mL`);
-  $('#phase').textContent = S.press ? '壓合後估算 · 未校準' : S.time === 0 ? '就緒' : S.time >= run.duration ? '試驗完成' : S.playing ? f.phase : `已暫停 · ${f.phase}`;
-  $('.phase').dataset.state = S.press ? 'press' : f.command ? 'dispense' : S.time >= run.duration ? 'done' : 'idle';
-  const label = S.playing ? '暫停' : S.time >= run.duration ? '再次播放' : S.time > 0 ? '繼續' : '開始試驗';
+  const pressed = S.stage === 'press';
+  if (!pressed) scene.update(f);
+  const done = S.time >= run.duration;
+  const phase = S.time === 0 ? '就緒' : done ? '點膠完成' : S.playing ? f.phase : `已暫停（${f.phase}）`;
+  const hud = $('#hud');
+  hud.dataset.state = done ? 'done' : f.command && S.time > 0 ? 'dispense' : 'idle';
+  hud.innerHTML = `<span class="dot"></span>${phase}<span>${fmt(f.t, 2)} s</span><span>出膠 ${fmt(f.output, 3)} mL</span><span>流量 ${fmt(f.q, 3)} mL/s</span><span class="wide">針嘴 ${fmt(f.x, 1)}, ${fmt(f.y, 1)}, ${fmt(f.z, 1)} mm</span>`;
+  renderLedger();
+  const label = S.playing ? '暫停' : done ? '再播一次' : S.time > 0 ? '繼續播放' : '播放點膠';
   $('#play').innerHTML = `${S.playing ? ICONS.pause : ICONS.play}<span>${label}</span>`;
   $('#focus-play').innerHTML = $('#play').innerHTML;
-  $('#time-readout').textContent = `${fmt(f.t, 3)} / ${fmt(run.duration, 3)} s`;
+  $('#time-readout').textContent = `${fmt(f.t, 2)} / ${fmt(run.duration, 2)} s`;
   $('#focus-time').textContent = $('#time-readout').textContent;
   for (const id of ['#scrubber', '#focus-scrub']) {
     $(id).max = $('#scrubber').max;
@@ -124,23 +106,23 @@ export function renderState() {
   moveCursor($('#chart'), S.chart, S.time);
 }
 $('#play').onclick = () => {
-  exitPress();
+  showStage('machine');
   if (S.time >= S.run.duration) S.time = 0;
   S.playing = !S.playing;
   S.clock = null;
   if (S.playing) setFocus(true);
   renderState();
 };
-// Focus mode: starting playback collapses the config, results and timeline panels so the stage fills the
-// window; a floating bar on the stage keeps play/pause, the timeline and「模擬壓合」reachable.
+// Focus mode: starting playback collapses the settings, results and timeline so the stage fills the window; a
+// floating bar on the stage keeps play / pause and the timeline reachable.
 export function setFocus(on) {
   $('#app').classList.toggle('focus', on);
   $('#focus-bar').hidden = !on;
-  $('#focus-toggle').setAttribute('aria-pressed', String(on));
-  $('#focus-toggle').innerHTML = on ? ICONS.collapse : ICONS.expand;
-  $('#focus-toggle').title = on ? '展開左右與下方欄位（F 或 Esc）' : '畫面最大化：收合左右與下方欄位（F）';
-  // The chart is sized from its container; redraw once it is visible again.
-  if (!on) requestAnimationFrame(() => renderChart());
+  const toggle = $('#focus-toggle');
+  toggle.setAttribute('aria-pressed', String(on));
+  toggle.innerHTML = on ? ICONS.collapse : ICONS.expand;
+  toggle.title = on ? '展開左右與下方欄位（F 或 Esc）' : '畫面最大化：收合左右與下方欄位（F）';
+  toggle.setAttribute('aria-label', on ? '展開面板' : '畫面最大化');
 }
 export const inFocus = () => $('#app').classList.contains('focus');
 // Keep the framed view clear of the floating bars at the bottom of the stage (playback bar, press bar).
@@ -161,36 +143,9 @@ function syncStageInset() {
 $('#focus-toggle').onclick = () => setFocus(!inFocus());
 $('#focus-exit').onclick = () => setFocus(false);
 $('#focus-play').onclick = () => $('#play').click();
-$('#focus-restart').onclick = () => $('#restart').click();
-$('#focus-scrub').oninput = (e) => {
-  $('#scrubber').value = e.target.value;
-  $('#scrubber').dispatchEvent(new Event('input'));
-};
-$('#focus-press').onclick = () => runPress();
-$('#restart').onclick = () => {
-  exitPress();
-  S.playing = false;
-  S.time = 0;
-  renderState();
-};
-$('#step').onclick = () => {
-  exitPress();
-  S.playing = false;
-  S.time = Math.min(S.run.duration, S.time + 0.010001);
-  renderState();
-};
-$('#scrubber').oninput = (e) => {
-  exitPress();
-  S.playing = false;
-  S.time = Math.min(S.run.duration, +e.target.value / 1000);
-  renderState();
-};
-export function seekBy(dt) {
-  exitPress();
-  S.playing = false;
-  S.time = Math.max(0, Math.min(S.run.duration, S.time + dt));
-  renderState();
-}
+$('#restart').onclick = $('#focus-restart').onclick = () => seek(0);
+$('#scrubber').oninput = $('#focus-scrub').oninput = (e) => seek(Number(e.target.value) / 1000);
+export const seekBy = (dt) => seek(S.time + dt);
 document.addEventListener('visibilitychange', () => {
   if (document.hidden && S.playing) {
     S.playing = false;
@@ -207,27 +162,25 @@ export function loop(now) {
   } else S.clock = null;
   requestAnimationFrame(loop);
 }
+/** What the 3D view shows, in words (for the report). */
+export const viewLabel = () => `${S.stage === 'press' ? '壓合結果' : VIEW_LABELS[scene.mode]} · ${scene.freeOrbit ? '自由旋轉' : `等角 ${scene.isoCorner + 1}`}${scene.projection === 'persp' ? ' · 透視' : ''}`;
 export function cameraLabels() {
   $$('[data-corner]').forEach((b) => b.classList.toggle('active', !scene.freeOrbit && Number(b.dataset.corner) === scene.isoCorner));
   $('#free-orbit').setAttribute('aria-pressed', String(scene.freeOrbit));
   $('#projection').setAttribute('aria-pressed', String(scene.projection === 'persp'));
-  $('#projection-label').textContent = scene.projection === 'persp' ? '透視' : '正交';
   $$('[data-view]').forEach((b) => b.classList.toggle('active', b.dataset.view === scene.mode));
-  const controls = scene.freeOrbit ? '左鍵旋轉 · 右鍵平移 · 滾輪縮放 · Home 重設' : '拖曳平移 · 滾輪縮放 · Home 重設';
-  $('#view-label').textContent = `${VIEW_LABELS[scene.mode]} · ${scene.freeOrbit ? '自由旋轉' : `等角 ${scene.isoCorner + 1}`}${scene.projection === 'persp' ? ' · 透視' : ''}`;
-  const geometry = S.press
-    ? '壓合後的膠形與覆蓋為未校準估算'
-    : ['whole', 'work', 'head', 'feed'].includes(scene.mode)
-      ? '設備依公開外形參考，局部、支架與管路為示意'
-      : '近看會隱藏上部機構；膠形為幾何示意';
-  const stageTip = $('#stage-tip');
-  stageTip.dataset.tip = `操作：${controls}\n所有零件以 mm 真實比例繪製；${geometry}。`;
-  stageTip.setAttribute('aria-label', stageTip.dataset.tip);
+  const geometry =
+    S.stage === 'press'
+      ? '壓合後的膠形與覆蓋是未校準的估算'
+      : ['whole', 'work', 'head', 'feed'].includes(scene.mode)
+        ? '機台照公開外形繪製，細部、支架與管路為示意'
+        : '近看會隱藏上部機構，膠形為幾何示意';
+  $('#stage-tip').textContent = `${scene.freeOrbit ? '左鍵旋轉、右鍵平移' : '拖曳平移'}、滾輪縮放。零件都是 mm 真實比例；${geometry}。`;
 }
 $$('[data-view]').forEach((b) =>
   b.addEventListener('click', () => {
     scene.fit(b.dataset.view);
-    if (!S.press) scene.update(S.frame);
+    scene.update(S.frame);
   }),
 );
 $$('[data-corner]').forEach((b) => b.addEventListener('click', () => scene.setCorner(Number(b.dataset.corner))));
@@ -240,6 +193,19 @@ $('#reset-camera').onclick = () => {
   scene.setFreeOrbit(false, false);
   scene.fit(scene.mode);
 };
+// The two menus on the stage: one open at a time, closed by a click elsewhere or Esc.
+const menus = $$('.stage .menu');
+menus.forEach((m) => m.addEventListener('toggle', () => m.open && menus.forEach((x) => x !== m && (x.open = false))));
+document.addEventListener('pointerdown', (e) => menus.forEach((m) => m.open && !m.contains(e.target) && (m.open = false)), true);
+/** Close an open menu; whether there was one. */
+export function closeMenus() {
+  const open = menus.filter((m) => m.open);
+  open.forEach((m) => {
+    m.open = false;
+    $('summary', m).focus();
+  });
+  return open.length > 0;
+}
 $('#show-exit').onchange = (e) => scene.setOverlayVisibility({ exitPath: e.target.checked });
 $('#show-planned').onchange = (e) => scene.setOverlayVisibility({ plannedPath: e.target.checked });
 $('#show-heat').onchange = (e) => scene.setOverlayVisibility({ heatSource: e.target.checked });

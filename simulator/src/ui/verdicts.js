@@ -7,7 +7,15 @@ import { limited } from '../goals.js';
 
 const digits = (v, d) => Number(v).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
 /** A press time in the unit a person would use: seconds, then minutes from 10 min, then hours from 2 h. */
-export const pressTimeText = (s) => (!Number.isFinite(s) ? '—' : s < 600 ? `${digits(s, s < 10 ? 1 : 0)} s` : s < 7200 ? `${digits(s / 60, 0)} 分` : `${digits(s / 3600, 1)} 小時`);
+export const pressTimeParts = (s, about = false) => {
+  const [value, unit] = timeParts(s);
+  return about && unit ? [String(Number(Number(value.replace(/,/g, '')).toPrecision(1))), unit] : [value, unit];
+};
+const timeParts = (s) => (!Number.isFinite(s) ? ['—', ''] : s < 600 ? [digits(s, s < 10 ? 1 : 0), 's'] : s < 7200 ? [digits(s / 60, 0), '分'] : s < 172800 ? [digits(s / 3600, 1), '小時'] : [digits(s / 86400, 0), '天']);
+export const pressTimeText = (s) => pressTimeParts(s).filter(Boolean).join(' ');
+/** The press time of a result: only its order of magnitude ("約 3 s") when trapped air held the plate up. */
+export const pressTimeOf = (m) => (m.airHeld && Number.isFinite(m.pressTime) ? `約 ${pressTimeParts(m.pressTime, true).join(' ')}` : pressTimeText(m.pressTime));
+export const AIR_HELD_NOTE = '「約」：封住的空氣撐住壓板，壓合時間取決於空氣何時衝破，只能看數量級。';
 export const thicknessText = (mm) => (!Number.isFinite(mm) ? '—' : digits(mm, mm < 0.1 ? 3 : 2));
 
 // The verdicts that carry a number. The glossary shows them with an x in its place.
@@ -25,6 +33,55 @@ export const missedAmount = (j) => missLabel(j.short > 1e-9 ? near(j.short) : ''
 /** Everything a judgement misses, for the places that list it all (results card, scenarios, tolerance, report). */
 export const missedAll = (j) =>
   [j.seated ? '' : j.unknown ? UNKNOWN_SEAT_LABEL : SEAT_LABEL, missedAmount(j), j.hot > 1e-9 ? hotLabel(Number.isFinite(j.hot) ? near(j.hot, 2) : '—') : '', j.slow > 1e-9 ? slowLabel(pressTimeText(j.slow)) : ''].filter(Boolean).join('・');
+
+/** The same as a sentence, for the verdict at the top of the results. */
+export const missedSentence = (j) =>
+  [
+    j.short > 1e-9 ? `覆蓋率差 ${near(j.short)} 個百分點` : '',
+    j.over > 1e-9 ? `溢膠超過 ${near(j.over)} mm` : '',
+    j.seated ? '' : j.unknown ? '膠層厚度沒有記錄' : '膠層沒有壓到墊片',
+    j.hot > 1e-9 ? `溫升超過 ${Number.isFinite(j.hot) ? near(j.hot, 2) : '—'} °C` : '',
+    j.slow > 1e-9 ? `壓合時間超過 ${pressTimeText(j.slow)}` : '',
+  ]
+    .filter(Boolean)
+    .join('，');
+
+// Short headings for the "needs attention" texts of the engine and the squeeze. A text without one of its own
+// takes its first clause.
+const ISSUE_TITLES = [
+  [/高於針嘴離面/, () => '針嘴埋進膠裡'],
+  [/^重複經過的地方膠會疊起來/, () => '針嘴碰到前一道膠'],
+  [/^末段平均截面低於/, () => '末段偏薄，可能欠膠'],
+  [/^末段平均截面高於/, () => '末段偏厚，可能積膠'],
+  [/^膠圍住一大片空氣/, () => '空氣撐住壓板，壓合時間只看數量級'],
+  [/^元件邊緣的膠條最高約 ([\d.]+) mm/, (m) => `元件邊緣的膠條高 ${m[1]} mm`],
+  [/壓不到墊片/, () => '壓不到墊片'],
+  [/^目標間隙 ([\d.]+) mm 接近/, (m) => `間隙 ${m[1]} mm 接近膠的最薄極限`],
+  [/資料表最小黏結層厚度為 ([\d.]+) mm/, (m) => `間隙比膠的最薄極限 ${m[1]} mm 還小`],
+  [/^保壓 .* 時膠層還在/, () => '保壓時間不夠，沒有壓到墊片'],
+  [/壓到墊片約需 ([^：]+)：/, (m) => `壓到墊片要 ${m[1]}`],
+  [/^熱源內有 (\d+) 處.*（共 ([\d.]+) mm²）/, (m) => `熱源內夾氣 ${m[1]} 處，${m[2]} mm²`],
+  [/^針嘴離面 .* 倍/, () => '針嘴離面太高'],
+  [/^圓弧段受向心加速度限制/, () => '圓弧上達不到設定速度'],
+  [/^反轉指令超過/, () => '反轉超過可回收量'],
+  [/^提前關膠距離達到/, () => '提前關膠太長，不會開膠'],
+  [/^路徑或(估算膠線|膠形)/, () => '膠可能超出工件'],
+  [/^(設定的)?熱源.*超出工件/, () => '熱源超出工件範圍'],
+  [/^估算有材料超出工件/, () => '有膠超出工件範圍'],
+  [/^熱源相對網格過小/, () => '熱源太小，網格不夠細'],
+  [/^工件超出所選設備/, () => '工件超出機台範圍'],
+  [/^工件／針嘴高度超出/, () => '高度超出 Z 行程'],
+  [/^可用膠量已耗盡/, () => '膠筒的膠不夠'],
+  [/^PCP 要把/, () => '螺桿泵壓力超過上限'],
+];
+/** An issue as { title, text }: a few words to scan, and the explanation. */
+export function issueParts(text) {
+  for (const [pattern, title] of ISSUE_TITLES) {
+    const m = text.match(pattern);
+    if (m) return { title: title(m), text };
+  }
+  return { title: text.split(/[：；。]/)[0], text };
+}
 
 /** The goals in words, always in the same order; `names` picks single ones (goals.js: missedLow, missedHigh). */
 export const GOAL_TEXT = Object.freeze({
@@ -62,7 +119,7 @@ export const VERDICTS = Object.freeze({
     label: '設備限制',
     cls: 'no-badge',
     plain: '機器調不出需要的膠量。最常見的是膠出不夠：壓力（或轉速）已經開到最大、移動速度也放到最慢了，還是不夠。多半是針頭太細。',
-    todo: '換粗一點的針頭（「針嘴」選「自動」會自己挑）、放寬移動速度的範圍，或先到設備頁用實測的出膠量校正。',
+    todo: '換粗一點的針頭（「針嘴」選「自動」會自己挑）、放寬移動速度的範圍，或先到「膠材」分頁用實測的出膠量校正。',
   },
   cycle: {
     label: '超過週期',

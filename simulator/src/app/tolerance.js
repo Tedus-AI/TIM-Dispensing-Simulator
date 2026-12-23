@@ -1,8 +1,7 @@
 // Tolerance fields and the three-case tolerance check of the results column.
 import { TOLERANCE_VERSION } from '../settings-check.js';
 import { defaultGapTolerance, doseToleranceOf, judgeTolerance, scaledRun, toleranceCases, toleranceRow, toleranceVerdict } from '../tolerance.js';
-import { ICONS } from '../ui/template.js';
-import { goalsText, missedAll, pressTimeText, thicknessText } from '../ui/verdicts.js';
+import { AIR_HELD_NOTE, goalsText, missedAll, pressTimeOf, thicknessText } from '../ui/verdicts.js';
 import { beginBusy, busyProgress, endBusy, esc, fmt, tip, toast } from './dom.js';
 import { store } from './storage.js';
 import { renderResults } from './results.js';
@@ -19,8 +18,8 @@ export const mmText = (mm) => String(Math.round(mm * 1000) / 1000);
 export const spreadText = (dose, gap) => `膠量 ±${pctText(dose)}%${gap > 0 ? `、間隙 ±${mmText(gap)} mm` : ''}`;
 const DOSE_TOL_NOTE = `量產時每次出膠量的正常漂移。留空＝依設備自動：氣壓時間式 ±${pctText(doseToleranceOf('R75'))}%（膠溫、膠齡、膠筒剩餘量都會影響），螺桿式 P300 ±${pctText(doseToleranceOf('P300'))}%。這兩個數字是 AI 初估，有實測秤重的話請填自己的值。`;
 const GAP_TOL_NOTE = '墊片、凸台與平面度的公差疊加。留空＝間隙的 10%；填 0＝不計間隙變動。';
-export const toleranceFields = ({ off = '', tips = true } = {}) =>
-  `<label>膠量 ±${tips ? tip(DOSE_TOL_NOTE) : ''} <input type="number" data-tol="dose" value="${S.tol.dose === null ? '' : pctText(S.tol.dose)}" placeholder="${pctText(doseToleranceOf(S.config.architecture))}" min="0" max="40" step="any" aria-label="膠量公差" ${off}> %</label><label>間隙 ±${tips ? tip(GAP_TOL_NOTE) : ''} <input type="number" data-tol="gap" value="${S.tol.gap ?? ''}" placeholder="${mmText(defaultGapTolerance(S.heat.gap))}" min="0" max="5" step="any" aria-label="間隙公差" ${off}> mm</label>`;
+export const toleranceFields = ({ off = '' } = {}) =>
+  `<label>膠量 ±${tip(DOSE_TOL_NOTE)} <input type="number" data-tol="dose" value="${S.tol.dose === null ? '' : pctText(S.tol.dose)}" placeholder="${pctText(doseToleranceOf(S.config.architecture))}" min="0" max="40" step="any" aria-label="膠量公差" ${off}> %</label><label>間隙 ±${tip(GAP_TOL_NOTE)} <input type="number" data-tol="gap" value="${S.tol.gap ?? ''}" placeholder="${mmText(defaultGapTolerance(S.heat.gap))}" min="0" max="5" step="any" aria-label="間隙公差" ${off}> mm</label>`;
 /** Take a tolerance field over; false when its value is not usable (the field gets its old value back). */
 export function setTolerance(el) {
   const key = el.dataset.tol;
@@ -45,21 +44,23 @@ export function toleranceView() {
 }
 export function toleranceHtml() {
   const t = toleranceView();
-  const head = `<div class="tol-head"><b>公差檢查${tip(`量產時膠量和間隙都會變動，兩者一起決定需要的膠量（熱源面積 × 間隙）：\n・膠少・間隙大：覆蓋最差、膠層最厚，熱阻最高；\n・膠多・間隙小：溢膠最多，也最難壓到墊片。\n這裡用目前的點膠設定，把每一段的膠量同比例增減（點膠機流量漂移），在三種間隙各壓一次，和目標（${goalsText(S.goals)}，可在「情境比較」或「自動最佳化」修改）比較。\n目前以${spreadText(tolDose(), tolGap())} 檢查；這兩個公差和「自動最佳化」共用。\n膠量：${DOSE_TOL_NOTE}\n間隙：${GAP_TOL_NOTE}`)}</b><button class="chip-btn" id="tol-run">${ICONS.ruler}${t ? '重新檢查' : '檢查'}</button></div><div class="tol-inputs">${toleranceFields({ tips: false })}</div>`;
-  if (!t) return `<div class="tol-box">${head}${S.tolCheck?.stale ? '<p class="note">設定已變更，請重新檢查。</p>' : ''}</div>`;
+  const head = `<div class="sub-head"><h3>公差檢查${tip(`量產時膠量和間隙都會變動，兩者一起決定需要的膠量（熱源面積 × 間隙）：\n・膠少・間隙大：覆蓋最差、膠層最厚，熱阻最高；\n・膠多・間隙小：溢膠最多，也最難壓到墊片。\n這裡把每一段的膠量同比例增減，在三種間隙各壓一次，和目標（${goalsText(S.goals)}）比較。公差和「自動最佳化」共用。`)}</h3><button class="chip-btn" id="tol-run">${t ? '重新檢查' : '檢查'}</button></div><div class="tol-inputs">${toleranceFields()}</div>`;
+  if (!t) return `<section class="sub tol-box">${head}${S.tolCheck?.stale ? '<p class="note">設定已變更，請重新檢查。</p>' : ''}</section>`;
   const v = t.verdict;
-  const cell = (ok, text, note = '') => `<td class="${ok ? '' : 'bad'}" ${note ? `data-tip="${esc(note)}" tabindex="0"` : ''}>${text}</td>`;
-  const seatNote = (r) => (r.seated ? `壓到墊片，花 ${pressTimeText(r.pressTime)}` : r.stalled === 'yield' ? '壓不到墊片：降伏應力撐住了壓合力' : '保壓時間內還沒壓到墊片');
-  const rows = t.rows
-    .map(
-      (r) =>
-        `<tr><th scope="row">${r.label}<small>${pctText(r.dose)}%・${thicknessText(r.gap)} mm</small></th>${cell(r.short <= 1e-9, fmt(r.coveredPercent, 1))}${cell(r.over <= 1e-9, fmt(r.squeezeOutMm, 1), `95% 的溢膠邊緣在 ${fmt(r.squeezeOutMm, 2)} mm 以內（判定用），最遠的一點 ${fmt(r.squeezeOutMaxMm, 2)} mm`)}<td class="${r.voidCount ? 'warn' : ''}">${r.voidCount}</td>${cell(r.seated && r.slow <= 1e-9, thicknessText(r.bondLineMm), seatNote(r))}${cell(r.hot <= 1e-9, fmt(r.rise, 2))}</tr>`,
-    )
-    .join('');
+  const line = (label, unit, ok, text) => `<tr><th scope="row">${label}${unit ? `<small>${unit}</small>` : ''}</th>${t.rows.map((r) => `<td class="${ok(r) ? '' : 'miss'}">${text(r)}</td>`).join('')}</tr>`;
+  const rows = [
+    line('膠量', '%', () => true, (r) => pctText(r.dose)),
+    line('間隙', 'mm', () => true, (r) => thicknessText(r.gap)),
+    line('覆蓋率', '%', (r) => r.short <= 1e-9, (r) => fmt(r.coveredPercent, 1)),
+    line('溢膠', 'mm', (r) => r.over <= 1e-9, (r) => fmt(r.squeezeOutMm, 1)),
+    line('膠層', 'mm', (r) => r.seated, (r) => thicknessText(r.bondLineMm)),
+    line('溫升', '°C', (r) => r.hot <= 1e-9, (r) => fmt(r.rise, 2)),
+    line('壓合時間', '', (r) => r.seated && r.slow <= 1e-9, (r) => pressTimeOf(r)),
+  ].join('');
   const nominal = t.rows[0];
   const verdict = v.pass ? '<span class="ok-badge">公差內都達標</span>' : `<span class="no-badge">${esc(missedAll(v))}</span>`;
-  const more = nominal.rise > 0 && Number.isFinite(v.rise) ? `，+${fmt((v.rise / nominal.rise - 1) * 100, 0)}%` : '';
-  return `<div class="tol-box">${head}<table class="tol"><thead><tr><th></th><th>覆蓋<small>%</small></th><th>溢出<small>mm</small></th><th>夾氣<small>處</small></th><th>膠層<small>mm</small></th><th>溫升<small>°C</small></th></tr></thead><tbody>${rows}</tbody></table><p class="tol-verdict">${verdict}<span>溫升最高 ${fmt(v.rise, 2)} °C（標稱 ${fmt(nominal.rise, 2)} °C${more}）</span></p></div>`;
+  const more = nominal.rise > 0 && Number.isFinite(v.rise) ? `，比標稱高 ${fmt((v.rise / nominal.rise - 1) * 100, 0)}%` : '';
+  return `<section class="sub tol-box">${head}<table class="tol"><thead><tr><th></th>${t.rows.map((r) => `<th scope="col">${esc(r.label).replace('・', '<br>')}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table><p class="tol-verdict">${verdict}<span>溫升最高 ${fmt(v.rise, 2)} °C${more}</span></p>${t.rows.some((r) => r.airHeld) ? `<p class="note">${AIR_HELD_NOTE}</p>` : ''}</section>`;
 }
 export async function runTolerance() {
   if (S.busy) return;
@@ -83,6 +84,7 @@ export async function runTolerance() {
     if (run !== S.run || JSON.stringify(heat) !== JSON.stringify(S.heat)) return toast('計算期間設定已變更，請重新檢查');
     const rows = cases.map((c, i) => toleranceRow(c, results[i], S.goals));
     S.tolCheck = { rows, settings, stale: false };
+    S.open.add('tolerance');
     renderResults();
     const v = toleranceVerdict(rows);
     toast(`${v.pass ? '公差內都達標' : `公差內有未達標的情況（${missedAll(v)}）`}：覆蓋最低 ${fmt(v.coverage, 1)}%、溢膠最多 ${fmt(v.overflow, 1)} mm`, v.pass ? 'ok' : 'error');

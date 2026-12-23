@@ -248,6 +248,7 @@ export function metricsOf(run, squeeze) {
     rise: s.thermal.rise,
     cycle: run.ending.motionEnd,
     pressTime: s.press?.pressTime ?? null,
+    airHeld: s.press?.airHeld === true, // trapped air carried the plate: the press time is an order of magnitude
     // Bond line the press ended on, the gap it aimed at, and what stopped it above the spacer (null: it got there).
     bondLineMm: s.thermal.bondLineMm,
     gapMm: s.press?.gapMm ?? null,
@@ -1048,6 +1049,7 @@ export async function optimizeSettings(config, heat, options = {}) {
       voidAreaMm2: Math.max(...band.map((r) => r.voidAreaMm2)),
       rise: Math.max(...band.map((r) => r.rise)),
       pressTime: Math.max(...band.map((r) => r.pressTime ?? 0)),
+      airHeld: band.some((r) => r.airHeld),
       bondLineMm: thickest.bondLineMm,
       gapMm: thickest.gapMm,
       stalled: band.map((r) => r.stalled).find((v) => v !== null) ?? null,
@@ -1058,7 +1060,7 @@ export async function optimizeSettings(config, heat, options = {}) {
     const ok = bandOk && judge(worst, goals).pass;
     // Every dose of the check, for the page to show where a goal was missed and which doses the equipment
     // could not lay (capped) or only by leaving the drive (fallback to the travel speed or gate time).
-    const bandPoints = band.map((r) => ({ shift: r.factor / c.factor - 1, factor: r.factor, laid: r.depositedMl / required, depositedMl: r.depositedMl, coveredPercent: r.coveredPercent, squeezeOutMm: r.squeezeOutMm, squeezeOutMaxMm: r.squeezeOutMaxMm, voidAreaMm2: r.voidAreaMm2, rise: r.rise, pressTime: r.pressTime, bondLineMm: r.bondLineMm, gapMm: r.gapMm, stalled: r.stalled, reached: r.reached, capped: !r.reached && r.depositedMl < required * r.factor, fallback: Boolean(r.fallback), standoff: r.settings.standoff, needleClear: r.needleClear !== false }));
+    const bandPoints = band.map((r) => ({ shift: r.factor / c.factor - 1, factor: r.factor, laid: r.depositedMl / required, depositedMl: r.depositedMl, coveredPercent: r.coveredPercent, squeezeOutMm: r.squeezeOutMm, squeezeOutMaxMm: r.squeezeOutMaxMm, voidAreaMm2: r.voidAreaMm2, rise: r.rise, pressTime: r.pressTime, airHeld: r.airHeld, bondLineMm: r.bondLineMm, gapMm: r.gapMm, stalled: r.stalled, reached: r.reached, capped: !r.reached && r.depositedMl < required * r.factor, fallback: Boolean(r.fallback), standoff: r.settings.standoff, needleClear: r.needleClear !== false }));
     const capped = bandPoints.filter((p) => p.capped);
     const capFactor = capped.length ? Math.max(...capped.map((p) => p.laid)) : c.capFactor;
     const passMarginOf = passMargin(worst, goals, o.verifyCell, plateOf(heat));

@@ -62,6 +62,7 @@ export function toleranceRow(c, squeeze, goals) {
       gapMm: c.gap,
       stalled: s.press ? s.press.stalled : 'unknown',
       pressTime: s.press?.pressTime ?? null,
+      airHeld: s.press?.airHeld === true,
       resistance: s.thermal.resistance,
       rise: s.thermal.rise,
     },
